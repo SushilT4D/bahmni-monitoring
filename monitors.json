@@ -1,7 +1,6 @@
 {
   "statusPage": {
-    "title": "Clinic System Status",
-    "description": "Green means working. If something is red, read the message at the top of this page for what it means and what to do."
+    "title": "Clinic System Status"
   },
   "groups": [
     {

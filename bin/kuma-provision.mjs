@@ -176,7 +176,7 @@ async function provision() {
             ...page.config,
             slug: SLUG,
             title: defs.statusPage.title,
-            description: defs.statusPage.description,
+            description: defs.statusPage.description || "",
             autoRefreshInterval: 30,
             showPoweredBy: false,
             footerText: "bahmni-monitoring - checks run every minute on this computer.",
