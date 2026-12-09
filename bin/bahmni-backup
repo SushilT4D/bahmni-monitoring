@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""bahmni-backup: dump MySQL and PostgreSQL from the Podman containers to the Mac's own disk (APFS).
+
+launchd runs this hourly; it only takes a backup when the newest complete one is older than
+BACKUP_INTERVAL_HOURS. An hourly trigger plus an age test keeps working on machines that lose power
+every few hours, where a plain 6-hour timer would keep restarting and never fire.
+
+Each backup goes to BACKUP_DIR/<YYYY-MM-DD_HHMM>/ and is written as <name>.partial first, then renamed and
+marked with a COMPLETE file, so a power cut never leaves something that looks like a good backup.
+
+  bahmni-backup           back up if one is due
+  bahmni-backup --now     back up now
+"""
+import fcntl
+import os
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import STATE_DIR, Config, log, run, save_json  # noqa: E402
+
+STATUS = STATE_DIR / "backup.json"
+
+
+def complete_sets(root):
+    return sorted(p for p in root.glob("*") if p.is_dir() and (p / "COMPLETE").is_file())
+
+
+def dump_to_file(cmd, out_path, env, gzip_it):
+    """Stream `podman exec ...` stdout (optionally through gzip) to a file. Returns error text or ''."""
+    full_env = dict(os.environ)
+    full_env.update(env)
+    with open(out_path, "wb") as out:
+        src = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=full_env)
+        if gzip_it:
+            gz = subprocess.Popen(["gzip", "-6"], stdin=src.stdout, stdout=out)
+            src.stdout.close()
+            err = src.stderr.read().decode(errors="replace")
+            src.wait()
+            gz.wait()
+            rc = src.returncode or gz.returncode
+        else:
+            data_err = src.communicate()
+            out.write(data_err[0])
+            err = data_err[1].decode(errors="replace")
+            rc = src.returncode
+    err = "\n".join(l for l in err.splitlines() if "Using a password" not in l).strip()
+    if rc != 0:
+        return "{} failed (rc={}): {}".format(cmd[5] if len(cmd) > 5 else cmd[0], rc, err[-300:])
+    if out_path.stat().st_size == 0:
+        return "{} produced an empty file".format(out_path.name)
+    return ""
+
+
+def backup(cfg, root):
+    mysql = cfg.get("MYSQL_CONTAINER", "bahmni-bahmni-mysql-1")
+    pg = cfg.get("POSTGRES_CONTAINER", "bahmni-bahmni-postgres-1")
+    pg_user = cfg.get("POSTGRES_SUPERUSER", "postgres")
+    env = {"MYSQL_PWD": cfg.get("MYSQL_ROOT_PASSWORD", ""), "PGPASSWORD": cfg.get("POSTGRES_SUPERUSER_PASSWORD", "")}
+
+    # Wait up to 10 minutes for the container engine (e.g. right after boot).
+    for _ in range(20):
+        if run(["podman", "info", "--format", "{{.Host.Hostname}}"], 25)[0] == 0:
+            break
+        time.sleep(30)
+    else:
+        return "the container engine is not running"
+
+    free_gb = shutil.disk_usage(str(root)).free / 1024 ** 3
+    if free_gb < cfg.float("HOST_DISK_MIN_FREE_GB", 20) + 5:
+        return "not enough free disk space ({:.0f} GB)".format(free_gb)
+
+    target = root / datetime.now().strftime("%Y-%m-%d_%H%M")
+    work = target.with_name(target.name + ".partial")
+    work.mkdir(parents=True, exist_ok=True)
+
+    jobs = [(["podman", "exec", "-e", "MYSQL_PWD", mysql, "mysqldump", "-uroot", "--all-databases",
+              "--single-transaction", "--routines", "--triggers", "--events"], "mysql-all.sql.gz", True)]
+    rc, out, err = run(["podman", "exec", "-e", "PGPASSWORD", pg, "psql", "-U", pg_user, "-d", "postgres", "-Atc",
+                        "SELECT datname FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres'"], 30, env=env)
+    if rc != 0:
+        return "cannot list PostgreSQL databases: " + err.strip()[-200:]
+    for db in out.split():
+        jobs.append((["podman", "exec", "-e", "PGPASSWORD", pg, "pg_dump", "-U", pg_user, "-Fc", db],
+                     "pg-{}.dump".format(db), False))
+    jobs.append((["podman", "exec", "-e", "PGPASSWORD", pg, "pg_dumpall", "-U", pg_user, "--globals-only"],
+                 "pg-globals.sql", False))
+
+    for cmd, name, gz in jobs:
+        error = dump_to_file(cmd, work / name, env, gz)
+        if error:
+            return error
+
+    os.replace(str(work), str(target))
+    (target / "COMPLETE").write_text(datetime.now().isoformat(timespec="seconds") + "\n")
+    return ""
+
+
+def prune(root, keep_days):
+    sets = complete_sets(root)
+    cutoff = time.time() - keep_days * 86400
+    for p in sets[:-2]:  # always keep the newest two
+        if (p / "COMPLETE").stat().st_mtime < cutoff:
+            shutil.rmtree(p, ignore_errors=True)
+            log("backup", "pruned {}".format(p.name))
+    for p in root.glob("*.partial"):
+        if p.stat().st_mtime < time.time() - 86400:
+            shutil.rmtree(p, ignore_errors=True)
+            log("backup", "removed stale {}".format(p.name))
+
+
+def main():
+    os.umask(0o077)  # dumps contain patient data
+    cfg = Config()
+    root = Path(cfg.get("BACKUP_DIR", str(Path.home() / "bahmni-backups")))
+    root.mkdir(parents=True, exist_ok=True)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock = open(STATE_DIR / "backup.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0
+
+    sets = complete_sets(root)
+    interval_h = cfg.float("BACKUP_INTERVAL_HOURS", 6)
+    if "--now" not in sys.argv and sets:
+        age_h = (time.time() - (sets[-1] / "COMPLETE").stat().st_mtime) / 3600
+        if age_h < interval_h:
+            return 0
+
+    t0 = time.time()
+    error = backup(cfg, root)
+    took = int(time.time() - t0)
+    if error:
+        log("backup", "FAILED after {}s: {}".format(took, error))
+        save_json(STATUS, {"ok": False, "last_error": error, "attempted_at": datetime.now().isoformat(timespec="seconds")})
+        return 1
+    log("backup", "ok in {}s".format(took))
+    save_json(STATUS, {"ok": True, "last_error": "", "last_success": datetime.now().isoformat(timespec="seconds"),
+                       "seconds": took})
+    prune(root, cfg.float("BACKUP_KEEP_DAYS", 7))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

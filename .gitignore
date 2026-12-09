@@ -1,0 +1,9 @@
+# Site-specific settings and generated secrets
+config.env
+
+# Uptime Kuma install, its SQLite database, check state and logs
+runtime/
+
+__pycache__/
+*.pyc
+.DS_Store

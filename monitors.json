@@ -1,0 +1,38 @@
+{
+  "statusPage": {
+    "title": "Clinic System Status",
+    "description": "Green means working. If something is red, read the message at the top of this page for what it means and what to do."
+  },
+  "groups": [
+    {
+      "name": "Clinic applications",
+      "monitors": [
+        { "key": "app_bahmni",   "name": "Bahmni screens (registration, clinical)", "impact": "Staff cannot open Bahmni screens." },
+        { "key": "app_openmrs",  "name": "Patient records (OpenMRS)",               "impact": "Patient records cannot be searched, opened or saved." },
+        { "key": "app_odoo",     "name": "Billing and pharmacy (Odoo)",             "impact": "Billing, pharmacy and stock screens are unavailable." },
+        { "key": "app_openelis", "name": "Laboratory (OpenELIS)",                   "impact": "Lab orders and results cannot be entered." },
+        { "key": "app_lab",      "name": "Lab results screen (Bahmni Lab)",         "impact": "The Bahmni lab results screen is unavailable." }
+      ]
+    },
+    {
+      "name": "Data and sync",
+      "monitors": [
+        { "key": "db_mysql",     "name": "Patient database (MySQL)",                 "impact": "Patient records cannot be read or saved." },
+        { "key": "db_postgres",  "name": "Billing and lab database (PostgreSQL)",    "impact": "Billing and lab data cannot be read or saved." },
+        { "key": "sync_cdc",     "name": "Change capture (Kafka Connect)",           "impact": "New records are not being queued for sync to the central server." },
+        { "key": "sync_slots",   "name": "Database sync slots",                      "impact": "Some changes may not be captured for sync, or the disk may fill up." },
+        { "key": "sync_upstream","name": "Sync to central server (MirrorMaker)",     "impact": "Records are not reaching the central server. They are kept here and sent later." },
+        { "key": "backup",       "name": "Local database backups",                   "impact": "If the system is damaged, recent records could be lost." }
+      ]
+    },
+    {
+      "name": "This computer",
+      "monitors": [
+        { "key": "power",        "name": "Power supply",                             "impact": "Repeated power cuts can damage the clinic data." },
+        { "key": "vm",           "name": "Container engine (Podman)",                "impact": "No clinic application can run until this is fixed." },
+        { "key": "containers",   "name": "Clinic services (containers)",             "impact": "One or more clinic services are stopped." },
+        { "key": "disk",         "name": "Disk space",                               "impact": "When the disk is full, records cannot be saved." }
+      ]
+    }
+  ]
+}

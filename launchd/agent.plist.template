@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Rendered by install.sh: __LABEL__, __PROGRAM__, __SCHEDULE__ and __PROJECT_DIR__ are replaced. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>__LABEL__</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>__PROGRAM__</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>__PROJECT_DIR__</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+__SCHEDULE__
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>StandardOutPath</key>
+	<string>__PROJECT_DIR__/runtime/logs/__NAME__.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>__PROJECT_DIR__/runtime/logs/__NAME__.err.log</string>
+</dict>
+</plist>

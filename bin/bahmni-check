@@ -1,0 +1,712 @@
+#!/usr/bin/env python3
+"""bahmni-check: run every health check once, push the results to Uptime Kuma, and alert on changes.
+
+Run every minute by launchd (org.bahmni.monitoring.check). Each check returns up/down with a
+plain-language summary plus "what to do". Results go to Kuma push monitors, runtime/state/status.json,
+a pinned incident on the status page, and a macOS notification when a problem appears or clears.
+
+  bahmni-check            run once (normal mode)
+  bahmni-check --print    run once and print the results table (no notifications)
+"""
+import fcntl
+import glob
+import html
+import json
+import re
+import shutil
+import socket
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import (  # noqa: E402
+    PROJECT_DIR, STATE_DIR, Config, load_json, load_monitors, log, push_token, run, save_json,
+)
+import heal  # noqa: E402
+
+UP, DOWN = "up", "down"
+CALL_SUPPORT = "Call technical support."
+STATE_FILE = STATE_DIR / "state.json"
+STATUS_FILE = STATE_DIR / "status.json"
+
+EMERGENCY_MARKERS = (
+    "Entering emergency mode",
+    "Structure needs cleaning",
+    "Metadata corruption detected",
+    "run xfs_repair",
+)
+
+
+class Result:
+    def __init__(self, status, summary, action="", detail="", ping=None, dependent=False):
+        self.status = status
+        self.summary = summary
+        self.action = action
+        self.detail = detail
+        self.ping = ping
+        self.dependent = dependent  # down only because something it relies on is down
+
+    def as_dict(self):
+        return {
+            "status": self.status, "summary": self.summary, "action": self.action,
+            "detail": self.detail, "ping": self.ping, "dependent": self.dependent,
+        }
+
+
+def ok(summary, ping=None):
+    return Result(UP, summary, ping=ping)
+
+
+def bad(summary, action=CALL_SUPPORT, detail=""):
+    return Result(DOWN, summary, action, detail)
+
+
+def needs_vm(ctx):
+    if ctx.vm_ok:
+        return None
+    return Result(DOWN, "Not available: the container engine is not running.",
+                  "See 'Container engine (Podman)' above.", dependent=True)
+
+
+def needs_container(ctx, name, label):
+    r = needs_vm(ctx)
+    if r:
+        return r
+    info = ctx.containers.get(name)
+    if info is None:
+        return bad("{} container ({}) does not exist.".format(label, name))
+    if info["state"] != "running":
+        return Result(DOWN, "{} is stopped (container {}).".format(label, name),
+                      "See 'Clinic services (containers)'.", dependent=True)
+    return None
+
+
+class Context:
+    def __init__(self, cfg, state):
+        self.cfg = cfg
+        self.state = state
+        self.now = time.time()
+        self.vm_ok = False
+        self.vm_booting = False
+        self.containers = {}
+        self.pg_ok = False
+
+
+# ---------------------------------------------------------------- machine ----
+
+# `last` output under LC_ALL=C: "user  console  Mon Jan  5 09:12 - crash  (00:41)".
+# The date order depends on the locale (en_IN prints "Tue  8 Dec"), so the C locale is forced.
+LAST_CRASH_RE = re.compile(
+    r"\sconsole\s+\w{3}\s+(\w{3})\s+(\d{1,2})\s+(\d{2}):(\d{2})\s+-\s+crash\s+\((?:(\d+)\+)?(\d{2}):(\d{2})\)"
+)
+
+
+def check_power(ctx):
+    rc, out, err = run(["last", "-300"], 15, env={"LC_ALL": "C", "LANG": "C"})
+    if rc != 0:
+        return ok("Could not read the restart history ({}).".format(err.strip()[:80]))
+    now = datetime.now()
+    crashes = set()
+    for line in out.splitlines():
+        m = LAST_CRASH_RE.search(line)
+        if not m:
+            continue
+        mon, day, hh, mm = m.group(1), int(m.group(2)), int(m.group(3)), int(m.group(4))
+        try:
+            start = datetime.strptime("{} {} {} {}:{}".format(now.year, mon, day, hh, mm), "%Y %b %d %H:%M")
+        except ValueError:
+            continue
+        if start > now + timedelta(days=1):
+            start = start.replace(year=now.year - 1)
+        dur = timedelta(days=int(m.group(5) or 0), hours=int(m.group(6)), minutes=int(m.group(7)))
+        crashes.add(start + dur)
+    recent = sorted(c for c in crashes if now - c <= timedelta(hours=24))
+    limit = ctx.cfg.int("POWER_LOSS_ALERT_COUNT", 3)
+    if not recent:
+        return ok("No power cuts or crashes in the last 24 hours.")
+    last = recent[-1].strftime("%H:%M")
+    if len(recent) < limit:
+        return ok("{} unexpected shutdown(s) in the last 24 hours (last around {}). The system recovered."
+                  .format(len(recent), last))
+    return bad("{} unexpected shutdowns in the last 24 hours (last around {})."
+               .format(len(recent), last),
+               "Check the power supply and UPS. This alert will display if there are {} power failures "
+               "within 24 hours.".format(limit))
+
+
+def console_log_path(machine_name):
+    rc, out, _ = run(["podman", "machine", "inspect", machine_name], 15)
+    try:
+        sock = json.loads(out)[0]["ConnectionInfo"]["PodmanSocket"]["Path"]
+        return Path(sock).parent / "{}.log".format(machine_name)
+    except (ValueError, KeyError, IndexError, TypeError):
+        return None
+
+
+def console_shows_emergency(path):
+    if not path or not path.is_file():
+        return None
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 256 * 1024))
+            tail = f.read().decode(errors="replace")
+    except OSError:
+        return None
+    for marker in EMERGENCY_MARKERS:
+        if marker in tail:
+            return marker
+    return None
+
+
+def check_vm(ctx):
+    rc, out, err = run(["podman", "machine", "list", "--format", "json"], 20)
+    if rc != 0:
+        return bad("Cannot query Podman ({}).".format((err or "error").strip()[:120]),
+                   "Restart the Mac mini once. If this stays red, " + CALL_SUPPORT.lower())
+    try:
+        machines = json.loads(out or "[]")
+    except ValueError:
+        machines = []
+    if not machines:
+        return bad("No Podman machine is set up on this computer.", CALL_SUPPORT)
+    m = next((x for x in machines if x.get("Default")), machines[0])
+    name = m.get("Name", "podman-machine-default")
+    timeout_min = ctx.cfg.int("VM_START_TIMEOUT_MIN", 5)
+
+    if m.get("Running") and not m.get("Starting"):
+        ctx.state.pop("vm_starting_since", None)
+        rc, _, err = run(["podman", "info", "--format", "{{.Host.Hostname}}"], 25)
+        if rc == 0:
+            ctx.vm_ok = True
+            return ok("Running.")
+        return bad("Running but not responding ({}).".format(err.strip()[:100]),
+                   "Restart the Mac mini once. If this stays red, " + CALL_SUPPORT.lower())
+
+    log_path = console_log_path(name)
+    marker = console_shows_emergency(log_path)
+    damaged = bad(
+        "The container engine's disk is damaged and it cannot start (console shows: '{}').".format(marker),
+        "Do not keep restarting the computer. " + CALL_SUPPORT + " The disk needs a repair (xfs_repair) - "
+        "see the bahmni-monitoring README, 'VM disk damaged'.",
+        detail=str(log_path))
+
+    if m.get("Starting"):
+        since = ctx.state.setdefault("vm_starting_since", ctx.now)
+        minutes = int((ctx.now - since) / 60)
+        if marker:
+            return damaged
+        if minutes >= timeout_min:
+            return bad("Stuck while starting for {} minutes.".format(minutes),
+                       CALL_SUPPORT + " Console log: {}".format(log_path), detail=str(log_path))
+        ctx.vm_booting = True
+        return ok("Starting up ({} min so far). Clinic applications will be available shortly.".format(minutes))
+
+    ctx.state.pop("vm_starting_since", None)
+    if marker:
+        return damaged
+    return bad("The container engine is stopped.",
+               "It normally starts by itself after a restart. If this stays red for 5 minutes, restart the "
+               "Mac mini once. If it is still red, " + CALL_SUPPORT.lower())
+
+
+def check_containers(ctx):
+    dep = needs_vm(ctx)
+    if dep:
+        return dep
+    rc, out, err = run(["podman", "ps", "-a", "--format", "{{.Names}}"], 20)
+    names = [n for n in out.split() if n]
+    if rc != 0 or not names:
+        return bad("Cannot list containers ({}).".format(err.strip()[:100]))
+    rc, out, err = run(["podman", "inspect", "--format", "json"] + names, 30)
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return bad("Cannot inspect containers ({}).".format(err.strip()[:100]))
+
+    history = ctx.state.setdefault("restart_history", {})
+    stopped, unhealthy, looping, managed = [], [], [], 0
+    for c in data:
+        name = c.get("Name", "").lstrip("/")
+        st = c.get("State", {}) or {}
+        health = ((st.get("Health") or {}).get("Status")) or ""
+        policy = ((c.get("HostConfig") or {}).get("RestartPolicy") or {}).get("Name", "")
+        restarts = int(c.get("RestartCount") or 0)
+        ctx.containers[name] = {"state": st.get("Status", ""), "health": health, "policy": policy}
+        if policy not in ("always", "unless-stopped"):
+            continue
+        managed += 1
+        if st.get("Status") != "running":
+            stopped.append(name)
+        elif health == "unhealthy":
+            unhealthy.append(name)
+        # crash-loop detection: restart count rising >= 3 within 15 minutes
+        h = [x for x in history.get(name, []) if ctx.now - x[0] <= 900]
+        h.append([ctx.now, restarts])
+        history[name] = h
+        if h[-1][1] - h[0][1] >= 3:
+            looping.append(name)
+
+    if not (stopped or unhealthy or looping):
+        return ok("All {} clinic services are running.".format(managed))
+    parts = []
+    if stopped:
+        parts.append("Stopped: " + ", ".join(sorted(stopped)))
+    if looping:
+        parts.append("Keeps restarting: " + ", ".join(sorted(looping)))
+    if unhealthy:
+        parts.append("Unhealthy: " + ", ".join(sorted(unhealthy)))
+    return bad(". ".join(parts) + ".",
+               CALL_SUPPORT + " (Support: 'podman logs <name>', then 'podman start <name>'.)")
+
+
+def check_disk(ctx):
+    usage = shutil.disk_usage("/")
+    free_gb = usage.free / 1024 ** 3
+    min_free = ctx.cfg.float("HOST_DISK_MIN_FREE_GB", 20)
+    vm_text, vm_bad = "", False
+    if ctx.vm_ok:
+        rc, out, _ = run(["podman", "machine", "ssh", "df -P /var"], 25)
+        m = re.search(r"\s(\d+)%\s", out or "")
+        if rc == 0 and m:
+            pct = int(m.group(1))
+            vm_text = " Container engine disk: {}% used.".format(pct)
+            vm_bad = pct >= ctx.cfg.int("VM_DISK_MAX_USED_PCT", 85)
+    summary = "Computer: {:.0f} GB free.{}".format(free_gb, vm_text)
+    if free_gb < min_free or vm_bad:
+        return bad("Disk space is running low. " + summary,
+                   CALL_SUPPORT + " Old backups or container images may need to be removed.")
+    return ok(summary)
+
+
+# --------------------------------------------------------------- databases ----
+
+def check_mysql(ctx):
+    name = ctx.cfg.get("MYSQL_CONTAINER", "bahmni-bahmni-mysql-1")
+    dep = needs_container(ctx, name, "The patient database")
+    if dep:
+        return dep
+    t0 = time.time()
+    rc, out, err = run(["podman", "exec", "-e", "MYSQL_PWD", name, "mysql", "-uroot", "-N", "-e", "SELECT 1"], 25,
+                       env={"MYSQL_PWD": ctx.cfg.get("MYSQL_ROOT_PASSWORD", "")})
+    ms = int((time.time() - t0) * 1000)
+    if rc == 0 and out.strip() == "1":
+        return ok("Accepting connections.", ping=ms)
+    _, logs, logs_err = run(["podman", "logs", "--since", "15m", name], 20)
+    errors = [l for l in (logs + logs_err).splitlines() if "[ERROR]" in l]
+    return bad("Not accepting connections ({}).".format((err or out).strip().splitlines()[-1][:120] if (err or out).strip() else "no response"),
+               CALL_SUPPORT, detail=errors[-1][:300] if errors else "")
+
+
+def psql(ctx, sql, db="postgres", timeout=25):
+    name = ctx.cfg.get("POSTGRES_CONTAINER", "bahmni-bahmni-postgres-1")
+    user = ctx.cfg.get("POSTGRES_SUPERUSER", "postgres")
+    return run(["podman", "exec", "-e", "PGPASSWORD", name, "psql", "-U", user, "-d", db, "-Atc", sql], timeout,
+               env={"PGPASSWORD": ctx.cfg.get("POSTGRES_SUPERUSER_PASSWORD", "")})
+
+
+def check_postgres(ctx):
+    name = ctx.cfg.get("POSTGRES_CONTAINER", "bahmni-bahmni-postgres-1")
+    dep = needs_container(ctx, name, "The billing and lab database")
+    if dep:
+        return dep
+    t0 = time.time()
+    rc, out, err = psql(ctx, "SELECT 1")
+    ms = int((time.time() - t0) * 1000)
+    if rc == 0 and out.strip() == "1":
+        ctx.pg_ok = True
+        return ok("Accepting connections.", ping=ms)
+    _, logs, logs_err = run(["podman", "logs", "--since", "15m", name], 20)
+    fatal = [l for l in (logs + logs_err).splitlines() if "PANIC" in l or "FATAL" in l]
+    return bad("Not accepting connections.", CALL_SUPPORT, detail=fatal[-1][:300] if fatal else err.strip()[:300])
+
+
+# -------------------------------------------------------------------- sync ----
+
+def clinic_connectors(ctx):
+    """Connector definitions shipped with the clinic (name, class, slot)."""
+    result = []
+    for f in sorted(glob.glob(str(ctx.cfg.clinic_dir / "connectors" / "*.json"))):
+        try:
+            d = json.loads(Path(f).read_text())
+        except (OSError, ValueError):
+            continue
+        conf = d.get("config", d)
+        result.append({"name": d.get("name") or Path(f).stem,
+                       "class": conf.get("connector.class", ""),
+                       "slot": conf.get("slot.name")})
+    return result
+
+
+def check_slots(ctx):
+    expected = [c["slot"] for c in clinic_connectors(ctx) if c["slot"] and "postgres" in c["class"].lower()]
+    if not expected:
+        return ok("No PostgreSQL sync slots are configured.")
+    if not ctx.pg_ok:
+        return Result(DOWN, "Not checked: the PostgreSQL database is not available.",
+                      "See 'Billing and lab database (PostgreSQL)'.", dependent=True)
+    rc, out, err = psql(ctx, "SELECT slot_name, active, COALESCE(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn),0)"
+                             " FROM pg_replication_slots")
+    if rc != 0:
+        return bad("Cannot read the sync slots ({}).".format(err.strip()[:100]))
+    slots = {}
+    for line in out.strip().splitlines():
+        parts = line.split("|")
+        if len(parts) == 3:
+            slots[parts[0]] = float(parts[2] or 0)
+    missing = [s for s in expected if s not in slots]
+    max_lag_gb = ctx.cfg.float("SLOT_MAX_LAG_GB", 5)
+    lagging = ["{} ({:.1f} GB)".format(s, b / 1024 ** 3) for s, b in slots.items() if b / 1024 ** 3 >= max_lag_gb]
+    gaps = ctx.state.get("sync_gaps", [])
+    if gaps and not missing:
+        return bad("A sync slot was recreated automatically after damage; changes in this period were not sent "
+                   "to the central server: {}.".format("; ".join(heal.gap_text(g) for g in gaps)),
+                   CALL_SUPPORT + " That period must be re-synced (support: then run bin/bahmni-heal ack-gaps).")
+    if missing:
+        return bad("Sync slot missing: {}. Changes to that database are not being captured for the central server."
+                   .format(", ".join(missing)),
+                   CALL_SUPPORT + " The slot must be recreated and the missed changes re-synced.")
+    if lagging:
+        return bad("Sync backlog is large: {}. The disk can fill up.".format(", ".join(lagging)),
+                   CALL_SUPPORT + " Sync has probably been stopped for a long time.")
+    biggest = max(slots.values()) / 1024 ** 2 if slots else 0
+    return ok("{} sync slot(s) present (largest backlog {:.0f} MB).".format(len(expected), biggest))
+
+
+def http_get(url, timeout=10, accept=None):
+    """GET without TLS verification (the clinic proxy uses a local certificate). Returns (code, body, ms, error)."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    req = urllib.request.Request(url, headers={"Accept": accept} if accept else {})
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+            body = r.read(65536).decode(errors="replace")
+            return r.status, body, int((time.time() - t0) * 1000), ""
+    except urllib.error.HTTPError as e:
+        return e.code, "", int((time.time() - t0) * 1000), ""
+    except Exception as e:  # noqa: BLE001 - any network failure is a "down"
+        return 0, "", int((time.time() - t0) * 1000), str(getattr(e, "reason", e))
+
+
+def check_cdc(ctx):
+    name = ctx.cfg.get("KAFKA_CONNECT_CONTAINER", "kafka-connect")
+    dep = needs_container(ctx, name, "Kafka Connect")
+    if dep:
+        return dep
+    base = ctx.cfg.get("LOCAL_CONNECT_URL") or ctx.cfg.get("KAFKA_CONNECT_URL") or "http://localhost:8083"
+    code, body, ms, err = http_get(base.rstrip("/") + "/connectors?expand=status")
+    if code != 200:
+        return bad("Kafka Connect is not answering ({}).".format(err or "HTTP {}".format(code)),
+                   "If it was just started, wait 2 minutes. Otherwise " + CALL_SUPPORT.lower())
+    try:
+        status = json.loads(body, strict=False)
+    except ValueError:
+        return bad("Kafka Connect returned an unexpected answer.")
+    problems = []
+    for c in clinic_connectors(ctx):
+        if c["name"] not in status:
+            problems.append("{} not registered".format(c["name"]))
+    for cname, info in sorted(status.items()):
+        st = (info.get("status") or {})
+        cstate = (st.get("connector") or {}).get("state", "?")
+        if cstate != "RUNNING":
+            problems.append("{} is {}".format(cname, cstate))
+        for t in st.get("tasks") or []:
+            if t.get("state") != "RUNNING":
+                problems.append("{} task {} is {}".format(cname, t.get("id"), t.get("state")))
+    if problems:
+        return bad("Sync connectors have problems: {}.".format("; ".join(problems)[:300]),
+                   CALL_SUPPORT + " (Support: scripts/check-sink-tasks.sh, check-source-connectors.sh.)")
+    return ok("{} connectors running.".format(len(status)), ping=ms)
+
+
+def check_upstream(ctx):
+    name = ctx.cfg.get("MIRRORMAKER_CONTAINER", "mirrormaker-connect")
+    dep = needs_container(ctx, name, "MirrorMaker")
+    if dep:
+        return dep
+    st = ctx.state.setdefault("upstream", {})
+    servers = (ctx.cfg.get("REMOTE_KAFKA_BOOTSTRAP_SERVERS") or "").split(",")[0].strip()
+    if servers and ctx.now - st.get("probed_at", 0) >= 300:  # probe at most every 5 min (limited bandwidth)
+        host, _, port = servers.rpartition(":")
+        reachable = False
+        try:
+            with socket.create_connection((host or servers, int(port or 9092)), timeout=8):
+                reachable = True
+        except (OSError, ValueError):
+            pass
+        st["probed_at"] = ctx.now
+        st["reachable"] = reachable
+        if reachable:
+            st.pop("offline_since", None)
+        else:
+            st.setdefault("offline_since", ctx.now)
+
+    _, logs, logs_err = run(["podman", "logs", "--since", "10m", name], 20)
+    text = logs + logs_err
+    if re.search(r"(Sasl|Ssl)?AuthenticationException|Authentication failed", text):
+        return bad("The central server is refusing this clinic's login or certificate.",
+                   CALL_SUPPORT + " (Support: scripts/check-mirrormaker.sh.)")
+    if st.get("reachable", True):
+        return ok("Connected to the central server.")
+    since = st.get("offline_since", ctx.now)
+    hours = (ctx.now - since) / 3600
+    when = datetime.fromtimestamp(since).strftime("%d %b %H:%M")
+    if hours >= ctx.cfg.float("UPSTREAM_OFFLINE_ALERT_HOURS", 24):
+        return bad("No connection to the central server for {:.0f} hours (since {}).".format(hours, when),
+                   "Check the internet connection. Records are kept safely here and will be sent when it "
+                   "returns. If the internet works, " + CALL_SUPPORT.lower())
+    return ok("No connection to the central server right now (since {}). Records are kept here and will be "
+              "sent when the connection returns.".format(when))
+
+
+def check_backup(ctx):
+    root = Path(ctx.cfg.get("BACKUP_DIR", str(Path.home() / "bahmni-backups")))
+    sets = sorted(p for p in root.glob("*") if (p / "COMPLETE").is_file()) if root.is_dir() else []
+    interval = ctx.cfg.float("BACKUP_INTERVAL_HOURS", 6)
+    max_age = interval * 1.5 + 1
+    last_run = load_json(STATE_DIR / "backup.json", {})
+    err = last_run.get("last_error") if not last_run.get("ok", True) else ""
+    if not sets:
+        return bad("No complete database backup exists yet.{}".format(" Last attempt failed: " + err if err else ""),
+                   CALL_SUPPORT if err else "Wait for the first backup to finish (up to 15 minutes).")
+    newest = sets[-1]
+    age_h = (ctx.now - (newest / "COMPLETE").stat().st_mtime) / 3600
+    size_gb = sum(f.stat().st_size for s in sets for f in s.glob("*") if f.is_file()) / 1024 ** 3
+    text = "Last backup {} ({:.1f} hours ago). {} kept, {:.1f} GB in {}.".format(
+        datetime.fromtimestamp((newest / "COMPLETE").stat().st_mtime).strftime("%d %b %H:%M"), age_h, len(sets),
+        size_gb, root)
+    if age_h > max_age:
+        return bad("No new backup for {:.0f} hours. {}{}".format(age_h, text,
+                   " Last attempt failed: " + err if err else ""), CALL_SUPPORT)
+    return ok(text)
+
+
+# -------------------------------------------------------------------- apps ----
+
+def proxy_base(ctx):
+    port = ctx.cfg.get("BAHMNI_PROXY_HTTPS_PORT", "443")
+    return "https://localhost" + ("" if port == "443" else ":" + port)
+
+
+def app_check(ctx, url, label, good=lambda code, body: code == 200, accept=None):
+    dep = needs_vm(ctx)
+    if dep:
+        return dep
+    code, body, ms, err = http_get(url, accept=accept)
+    if good(code, body):
+        return ok("Responding ({} ms).".format(ms), ping=ms)
+    if code in (502, 503, 504):
+        why = "{} is starting or not responding (HTTP {}).".format(label, code)
+    elif code == 0:
+        why = "{} cannot be reached ({}).".format(label, err[:80])
+    else:
+        why = "{} answered with an error (HTTP {}).".format(label, code)
+    return bad(why, "If the computer was just restarted, wait 10 minutes. Otherwise " + CALL_SUPPORT.lower(),
+               detail=url)
+
+
+def check_app_bahmni(ctx):
+    return app_check(ctx, proxy_base(ctx) + "/bahmni/home/", "Bahmni")
+
+
+def check_app_openmrs(ctx):
+    return app_check(ctx, proxy_base(ctx) + "/openmrs/ws/rest/v1/session", "OpenMRS",
+                     good=lambda c, b: c == 200 and '"authenticated"' in b, accept="application/json")
+
+
+def check_app_odoo(ctx):
+    return app_check(ctx, "http://localhost:{}/web/login".format(ctx.cfg.get("ODOO_HOST_PORT", "8069")), "Odoo")
+
+
+def check_app_openelis(ctx):
+    return app_check(ctx, proxy_base(ctx) + "/openelis/", "OpenELIS")
+
+
+def check_app_lab(ctx):
+    return app_check(ctx, proxy_base(ctx) + "/lab/", "Bahmni Lab")
+
+
+# Order matters: vm/containers/postgres set flags that later checks depend on.
+CHECKS = [
+    ("power", check_power), ("vm", check_vm), ("containers", check_containers), ("disk", check_disk),
+    ("db_mysql", check_mysql), ("db_postgres", check_postgres), ("sync_slots", check_slots),
+    ("sync_cdc", check_cdc), ("sync_upstream", check_upstream), ("backup", check_backup),
+    ("app_bahmni", check_app_bahmni), ("app_openmrs", check_app_openmrs), ("app_odoo", check_app_odoo),
+    ("app_openelis", check_app_openelis), ("app_lab", check_app_lab),
+]
+
+
+# ----------------------------------------------------------------- outputs ----
+
+def push_to_kuma(cfg, key, r):
+    secret = cfg.get("KUMA_PUSH_SECRET")
+    if not secret:
+        return
+    msg = r.summary if r.status == UP else "{} What to do: {}".format(r.summary, r.action)
+    q = {"status": r.status, "msg": msg[:900]}
+    if r.ping is not None:
+        q["ping"] = str(r.ping)
+    url = "{}/api/push/{}?{}".format(cfg.kuma_url, push_token(secret, key), urllib.parse.urlencode(q))
+    try:
+        urllib.request.urlopen(url, timeout=5).read()
+    except Exception as e:  # noqa: BLE001
+        log("check", "push {} failed: {}".format(key, e))
+
+
+def notify(title, body):
+    def esc(s):
+        return s.replace("\\", "\\\\").replace('"', '\\"')
+    run(["osascript", "-e", 'display notification "{}" with title "{}" sound name "Basso"'.format(
+        esc(body[:240]), esc(title[:80]))], 10)
+
+
+def build_incident(confirmed, results, names, impacts):
+    roots = [k for k in confirmed if not results[k].dependent]
+    deps = [k for k in confirmed if results[k].dependent]
+    if not roots:
+        roots, deps = deps, []
+    blocks = []
+    for k in roots:
+        r = results[k]
+        # Only the issue line is highlighted (class styled by status-page.css); the rest stays plain.
+        blocks.append('<div class="bm-issue">{}: {}</div>\n\n*What this means:* {}\n\n*What to do:* {}'.format(
+            html.escape(names[k]), html.escape(r.summary), impacts.get(k, ""), r.action))
+    if deps:
+        blocks.append("Also unavailable because of the problem above: {}.".format(", ".join(names[k] for k in deps)))
+    title = "Problem: {}".format(names[roots[0]]) if len(roots) == 1 else "{} problems need attention".format(len(roots))
+    return {"title": title, "content": "\n\n---\n\n".join(blocks), "style": "light"}
+
+
+def add_repairs(incident, repairs):
+    """List automatic repairs of the last 24h under the problems, or alone as a blue notice."""
+    if not repairs:
+        return incident
+    lines = "\n".join("- {} {}{}".format(datetime.fromtimestamp(a["at"]).strftime("%d %b %H:%M"),
+                                         html.escape(a["summary"]), "" if a["ok"] else " **(did not work)**")
+                      for a in repairs)
+    text = "*Repaired automatically in the last 24 hours:*\n\n" + lines
+    if incident:
+        incident["content"] += "\n\n---\n\n" + text
+        return incident
+    return {"title": "Repaired automatically", "content": text + "\n\nNo action is needed.", "style": "info"}
+
+
+def main():
+    print_only = "--print" in sys.argv
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock = open(STATE_DIR / "check.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0  # previous run still going
+
+    cfg = Config()
+    state = load_json(STATE_FILE, {})
+    ctx = Context(cfg, state)
+    monitors = load_monitors()
+    names, impacts = {}, {}
+    for g in monitors["groups"]:
+        for m in g["monitors"]:
+            names[m["key"]] = m["name"]
+            impacts[m["key"]] = m.get("impact", "")
+
+    results = {}
+    for key, fn in CHECKS:
+        try:
+            results[key] = fn(ctx)
+        except Exception as e:  # noqa: BLE001 - a broken check must not stop the others
+            log("check", "check {} crashed: {!r}".format(key, e))
+            results[key] = bad("The check itself failed ({}).".format(e), CALL_SUPPORT)
+        if not print_only:
+            push_to_kuma(cfg, key, results[key])
+
+    # Debounce: a problem must be seen on 2 consecutive runs before alerting; nothing alerts while booting.
+    streak = state.setdefault("down_streak", {})
+    for key, r in results.items():
+        streak[key] = streak.get(key, 0) + 1 if r.status == DOWN else 0
+    confirmed = [k for k, _ in CHECKS if streak.get(k, 0) >= 2]
+    if ctx.vm_booting:
+        # While the VM boots, dependent checks are red only because of that: don't raise them as new
+        # problems, but don't report already-known ones as resolved either.
+        known = set(state.get("notified", []))
+        confirmed = [k for k, _ in CHECKS
+                     if (k in confirmed and not results[k].dependent)
+                     or (k in known and results[k].status == DOWN)]
+
+    # Automatic repairs (bin/heal.py). Results show up on the next run's checks.
+    repaired = []
+    if not print_only:
+        try:
+            repaired = heal.heal(ctx, results, clinic_connectors(ctx), confirmed)
+        except Exception as e:  # noqa: BLE001
+            log("check", "heal crashed: {!r}".format(e))
+        for a in repaired:
+            if a["ok"]:
+                notify("Clinic system repaired itself", a["summary"])
+            else:
+                notify("Clinic system: automatic repair failed", "{} ({}). {}".format(
+                    a["key"].replace("_", " "), a["target"], CALL_SUPPORT))
+
+    incident = build_incident(confirmed, results, names, impacts) if confirmed else None
+    incident = add_repairs(incident, heal.recent(state))
+    # The banner is rewritten whenever its text changes (problems, details, advice or format), not every run.
+    sig = json.dumps(incident, sort_keys=True)
+    if incident:
+        incident["content"] += "\n\n_Updated {}_".format(datetime.now().strftime("%d %b %Y %H:%M"))
+    status = {
+        "checked_at": datetime.now().isoformat(timespec="seconds"),
+        "results": {k: dict(results[k].as_dict(), name=names.get(k, k)) for k, _ in CHECKS},
+        "confirmed_problems": confirmed,
+        "incident": incident,
+    }
+    save_json(STATUS_FILE, status)
+
+    if print_only:
+        for key, _ in CHECKS:
+            r = results[key]
+            print("{:4} {:40} {}{}".format("OK" if r.status == UP else "FAIL", names.get(key, key), r.summary,
+                                           "\n     -> " + r.action if r.status == DOWN else ""))
+        save_json(STATE_FILE, state)
+        return 0
+
+    if sig != state.get("incident_sig"):
+        node = cfg.get("NODE_BIN", "/opt/homebrew/opt/node@22/bin/node")
+        rc, out, err = run([node, str(PROJECT_DIR / "bin" / "kuma-provision.mjs"), "incident"], 60)
+        if rc == 0:
+            state["incident_sig"] = sig
+        else:
+            log("check", "incident update failed: {}".format((err or out).strip()[-300:]))
+
+    # Desktop notification on new problems / all clear.
+    notified = set(state.get("notified", []))
+    new = [k for k in confirmed if k not in notified]
+    if cfg.get("NOTIFY", "1") == "1":
+        if new:
+            root = next((k for k in new if not results[k].dependent), new[0])
+            r = results[root]
+            more = " (+{} more)".format(len(new) - 1) if len(new) > 1 else ""
+            notify("Clinic system problem: {}{}".format(names.get(root, root), more),
+                   "{} {}".format(r.summary, r.action))
+        elif notified and not confirmed:
+            notify("Clinic system: all clear", "All checks are green again.")
+    for k in new:
+        log("check", "PROBLEM {}: {} | {}".format(k, results[k].summary, results[k].action))
+    for k in notified - set(confirmed):
+        log("check", "RESOLVED {}".format(k))
+    state["notified"] = confirmed
+    save_json(STATE_FILE, state)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

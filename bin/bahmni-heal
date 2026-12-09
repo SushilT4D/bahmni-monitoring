@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""bahmni-heal: support tool for the automatic repairs that bahmni-check runs every minute (see bin/heal.py).
+
+  bahmni-heal status     repairs of the last 30 days, open sync gaps, remedies that hit their attempt limit
+  bahmni-heal dry-run    run the checks now and show which repairs would run (changes nothing)
+  bahmni-heal ack-gaps   after re-syncing the periods listed by `status`, clear them (the slot check turns green)
+"""
+import fcntl
+import sys
+import time
+from datetime import datetime
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN))
+from common import STATE_DIR, Config, load_json, log, save_json  # noqa: E402
+import heal  # noqa: E402
+
+STATE_FILE = STATE_DIR / "state.json"
+
+
+def fmt(t):
+    return datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M") if t else "?"
+
+
+def locked():
+    lock = open(STATE_DIR / "check.lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)  # wait for a running bahmni-check
+    return lock
+
+
+def main(cmd):
+    if cmd == "status":
+        state = load_json(STATE_FILE, {})
+        print("Repairs (last 30 days):")
+        for a in state.get("heal_history", []) or []:
+            print("  {}  {:15} {:28} {}".format(fmt(a["at"]), a["key"], a["target"], "ok" if a["ok"] else "FAILED"))
+            for s in a["steps"]:
+                print("      - " + s)
+        print("Open sync gaps (not yet re-synced):")
+        for g in state.get("sync_gaps", []) or []:
+            print("  {}  {} -> {}  (old offset: {})".format(g["slot"], fmt(g.get("from")), fmt(g.get("to")),
+                                                           g.get("offset_backup")))
+        print("Gave up (attempt limit reached, needs support):")
+        for k, t in (state.get("heal_gaveup") or {}).items():
+            print("  {}  since {}".format(k, fmt(t)))
+        return 0
+    if cmd == "ack-gaps":
+        lock = locked()  # noqa: F841
+        state = load_json(STATE_FILE, {})
+        gaps = state.pop("sync_gaps", [])
+        state.setdefault("sync_gaps_acked", []).extend(dict(g, acked=time.time()) for g in gaps)
+        save_json(STATE_FILE, state)
+        log("heal", "ack-gaps: cleared {} gap(s)".format(len(gaps)))
+        print("Cleared {} gap(s).".format(len(gaps)))
+        return 0
+    if cmd == "dry-run":
+        lock = locked()  # noqa: F841
+        chk = SourceFileLoader("bahmni_check", str(BIN / "bahmni-check")).load_module()
+        ctx = chk.Context(Config(), load_json(STATE_FILE, {}))
+        results = {k: fn(ctx) for k, fn in chk.CHECKS}
+        down = [k for k, r in results.items() if r.status == chk.DOWN]
+        print("Checks down now:", ", ".join(down) or "none")
+        # Treat everything down now as confirmed, so gated remedies are shown too.
+        acts = heal.heal(ctx, results, chk.clinic_connectors(ctx), down, dry_run=True)
+        print("Repairs that would run:", "none" if not acts else "")
+        for a in acts:
+            print("  {} {}: {}".format(a["key"], a["target"], a["summary"]))
+        return 0
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else ""))
