@@ -659,7 +659,8 @@ def push_to_kuma(cfg, key, r):
     secret = cfg.get("KUMA_PUSH_SECRET")
     if not secret:
         return
-    msg = r.summary if r.status == UP else "{} What to do: {}".format(r.summary, r.action)
+    # What was found, for support (Kuma's history and Slack); the staff's "what to do" is on the status page banner.
+    msg = r.summary if r.status == UP or not r.detail else "{} Log: {}".format(r.summary, r.detail)
     q = {"status": r.status, "msg": msg[:900]}
     if r.ping is not None:
         q["ping"] = str(r.ping)

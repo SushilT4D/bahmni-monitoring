@@ -51,7 +51,10 @@ const RETENTION = parseInt(get("KUMA_RETENTION_DAYS", "60"), 10);
 const PUSH_INTERVAL = parseInt(get("PUSH_INTERVAL_SECONDS", "180"), 10);
 const SLACK_WEBHOOK_URL = get("SLACK_WEBHOOK_URL", "");
 const SLACK_NAME = "Slack (bahmni-monitoring)";
-const CLINIC_NAME = get("BHS_LOCATION", "clinic");
+const CLINIC_SLUG = get("BHS_LOCATION", "clinic");
+const CLINIC_NAME = CLINIC_SLUG.charAt(0).toUpperCase() + CLINIC_SLUG.slice(1);
+// One line per alert: Kuma's default repeats the monitor name; status and name come from Kuma, the text from bahmni-check.
+const SLACK_TEMPLATE = `{{ status }} · ${CLINIC_NAME} · {{ name }}: {{ heartbeatJSON.msg }}`;
 
 if (!PASS || !SECRET) {
     console.error("config.env must set KUMA_ADMIN_PASSWORD and KUMA_PUSH_SECRET (run install.sh)");
@@ -132,6 +135,7 @@ async function provision() {
             const res = await must(socket, "addNotification", {
                 name: SLACK_NAME, type: "slack", slackwebhookURL: SLACK_WEBHOOK_URL,
                 slackusername: `Bahmni ${CLINIC_NAME}`, slackiconemo: ":hospital:",
+                slackUseTemplate: true, slackTemplate: SLACK_TEMPLATE, slackrichmessage: false,
                 isDefault: true, applyExisting: true, active: true,
             }, old ? old.id : null);
             notificationIDList[res.id] = true;
