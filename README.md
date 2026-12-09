@@ -1,6 +1,6 @@
 # bahmni-monitoring
 
-A status dashboard and local database backups for a Bahmni clinic Mac mini running in Podman.
+A status dashboard with automatic repairs for a Bahmni clinic Mac mini running in Podman.
 Built for remote sites with unreliable power and limited internet. Everything runs on the Mac itself,
 outside the Podman VM, so it keeps working when the VM is down.
 
@@ -9,7 +9,8 @@ outside the Podman VM, so it keeps working when the VM is down.
   what it means and what to do.
 - **macOS notification** when a problem appears (after 2 consecutive failed checks) and when all checks are
   green again.
-- **Local database backups** every 6 hours to `~/bahmni-backups`, kept for 7 days.
+- **Backup check**: the clinic's own backups (bahmni-local `scripts/backup-databases.sh`, every 6 hours to
+  `~/bahmni-backups`) turn red when the newest is too old or the last run failed.
 
 ## How it works
 
@@ -17,7 +18,6 @@ outside the Podman VM, so it keeps working when the VM is down.
 |---|---|---|
 | [Uptime Kuma](https://github.com/louislam/uptime-kuma) 2.x | Dashboard, history (SQLite, 60 days) | LaunchAgent `org.bahmni.monitoring.kuma`, always on |
 | `bin/bahmni-check` | All health checks (Python stdlib only). Pushes results to Kuma push monitors, pins/clears the status-page banner, sends notifications | LaunchAgent `org.bahmni.monitoring.check`, every 60 s |
-| `bin/bahmni-backup` | `mysqldump` + `pg_dump` from the containers to `BACKUP_DIR` | LaunchAgent `org.bahmni.monitoring.backup`, hourly; backs up when the newest backup is older than `BACKUP_INTERVAL_HOURS` |
 | `bin/kuma-provision.mjs` | Creates Kuma's admin user, settings, monitors and status page from `monitors.json`. Idempotent | `install.sh`, and by the checker for the banner |
 
 Every check runs in the checker, and Kuma only receives the results through push monitors. That gives
@@ -66,7 +66,6 @@ Useful commands:
 
 ```bash
 bin/bahmni-check --print                 # run all checks now and print them (no notifications)
-bin/bahmni-backup --now                  # take a backup now
 tail -f runtime/logs/check.log           # problems found / resolved
 cat runtime/state/status.json            # latest results, including the banner text
 ```
@@ -104,18 +103,7 @@ Not repaired automatically: a damaged VM disk (`xfs_repair -L` can throw away da
 
 ## Restoring from a backup
 
-Each backup is a folder `~/bahmni-backups/<YYYY-MM-DD_HHMM>/` with a `COMPLETE` marker:
-`mysql-all.sql.gz`, `pg-<db>.dump` (custom format) and `pg-globals.sql`.
-
-```bash
-B=~/bahmni-backups/<YYYY-MM-DD_HHMM>
-gunzip -c $B/mysql-all.sql.gz | podman exec -i -e MYSQL_PWD bahmni-bahmni-mysql-1 mysql -uroot      # MYSQL_PWD from clinic .env
-podman exec -i bahmni-bahmni-postgres-1 psql -U postgres < $B/pg-globals.sql
-podman exec -i bahmni-bahmni-postgres-1 pg_restore -U postgres -d odoo --clean --if-exists < $B/pg-odoo.dump
-```
-
-Stop the application containers first. After a restore, the Debezium replication slots and Kafka Connect
-offsets will not match the restored data, so a re-sync with the central server is needed.
+See `scripts/backup-databases.sh` in bahmni-local.
 
 ## Runbook: "VM disk damaged" (emergency mode / XFS corruption)
 
@@ -151,7 +139,7 @@ and `podman machine list` shows "Currently starting" indefinitely. The console l
    tools/vm-console.py $T 5 'sync; poweroff -f'
    ```
 5. `podman machine start`. Start MySQL and Postgres first and read their logs for crash recovery. Then
-   take a full dump (`bin/bahmni-backup --now`) as an integrity check before starting the applications.
+   take a full dump (bahmni-local `clinic/scripts/backup-databases.sh --now`) as an integrity check before starting the applications.
    Find the files the repair touched with `sudo find / -xdev -inum <inode>` inside the VM, and check
    `/sysroot/lost+found`.
 6. Once everything is verified, delete the `.pre-repair-*` clones.
@@ -170,7 +158,6 @@ monitors.json               check names, groups and staff-facing "what this mean
 bin/bahmni-check            health checks, Kuma push, banner, notifications
 bin/heal.py                 automatic repairs, run by bahmni-check after each check run
 bin/bahmni-heal             support CLI: repair history, dry run, clear sync gaps
-bin/bahmni-backup           database dumps and pruning
 bin/kuma-provision.mjs      Kuma setup and banner via its socket.io API
 status-page.css             status page styling (only the problem line is red)
 bin/run-kuma.sh             starts Kuma (SQLite data in runtime/data)

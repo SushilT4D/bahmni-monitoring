@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Configure Uptime Kuma for bahmni-monitoring through its socket.io API (Kuma has no REST API for this).
 //
-//   kuma-provision.mjs            create admin user, settings (retention, entry page), push monitors, status page
+//   kuma-provision.mjs            create admin user, settings (retention, entry page), Slack alerts, push monitors,
+//                                 status page
 //   kuma-provision.mjs incident   pin / clear the problem banner on the status page from runtime/state/status.json
 //
 // Idempotent: monitors are matched by push token (sha256(KUMA_PUSH_SECRET:key)[:32], same as bin/common.py),
@@ -38,7 +39,9 @@ function parseEnv(path) {
 }
 
 const cfg = parseEnv(join(PROJECT_DIR, "config.env"));
-const get = (k, d) => (cfg[k] !== undefined && cfg[k] !== "" ? cfg[k] : d);
+// The clinic's .env below config.env, as in bin/common.py: fleet-wide values such as SLACK_WEBHOOK_URL live there.
+const clinic = parseEnv(join(cfg.CLINIC_DIR || join(process.env.HOME || "", "bahmni-local", "clinic"), ".env"));
+const get = (k, d) => (cfg[k] !== undefined && cfg[k] !== "" ? cfg[k] : clinic[k] !== undefined && clinic[k] !== "" ? clinic[k] : d);
 const URL = `http://${get("KUMA_HOST", "127.0.0.1")}:${get("KUMA_PORT", "3001")}`;
 const USER = get("KUMA_ADMIN_USER", "admin");
 const PASS = get("KUMA_ADMIN_PASSWORD");
@@ -46,6 +49,9 @@ const SECRET = get("KUMA_PUSH_SECRET");
 const SLUG = get("KUMA_STATUS_SLUG", "clinic");
 const RETENTION = parseInt(get("KUMA_RETENTION_DAYS", "60"), 10);
 const PUSH_INTERVAL = parseInt(get("PUSH_INTERVAL_SECONDS", "180"), 10);
+const SLACK_WEBHOOK_URL = get("SLACK_WEBHOOK_URL", "");
+const SLACK_NAME = "Slack (bahmni-monitoring)";
+const CLINIC_NAME = get("BHS_LOCATION", "clinic");
 
 if (!PASS || !SECRET) {
     console.error("config.env must set KUMA_ADMIN_PASSWORD and KUMA_PUSH_SECRET (run install.sh)");
@@ -83,8 +89,11 @@ async function must(socket, event, ...args) {
     return res;
 }
 
+let notificationList = [];
+
 async function login(socket) {
     const monitorList = new Promise((resolve) => socket.once("monitorList", resolve));
+    socket.on("notificationList", (list) => { notificationList = list || []; });
     if (await call(socket, "needSetup")) {
         await must(socket, "setup", USER, PASS);
         console.log(`created admin user '${USER}'`);
@@ -116,6 +125,21 @@ async function provision() {
         await must(socket, "setSettings", settings, PASS);
         console.log(`settings: keep ${RETENTION} days of history, entry page /status/${SLUG}`);
 
+        // Slack: one channel, on every monitor (applyExisting) and on new ones (isDefault, notificationIDList).
+        const notificationIDList = {};
+        if (SLACK_WEBHOOK_URL) {
+            const old = notificationList.find((n) => n.name === SLACK_NAME);
+            const res = await must(socket, "addNotification", {
+                name: SLACK_NAME, type: "slack", slackwebhookURL: SLACK_WEBHOOK_URL,
+                slackusername: `Bahmni ${CLINIC_NAME}`, slackiconemo: ":hospital:",
+                isDefault: true, applyExisting: true, active: true,
+            }, old ? old.id : null);
+            notificationIDList[res.id] = true;
+            console.log(`slack alerts ${old ? "updated" : "added"}: every monitor posts when it turns red or green`);
+        } else {
+            console.log("slack alerts: none (SLACK_WEBHOOK_URL is not set)");
+        }
+
         // Push monitors, one per check.
         const publicGroupList = [];
         for (const group of defs.groups) {
@@ -125,7 +149,7 @@ async function provision() {
                 let mon = existing.find((x) => x.pushToken === t);
                 if (!mon) {
                     const res = await must(socket, "add", {
-                        ...MONITOR_DEFAULTS, name: m.name, description: m.impact || "", pushToken: t,
+                        ...MONITOR_DEFAULTS, name: m.name, description: m.impact || "", pushToken: t, notificationIDList,
                     });
                     mon = { id: res.monitorID, name: m.name };
                     console.log(`added monitor: ${m.name}`);

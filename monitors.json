@@ -31,7 +31,11 @@
         { "key": "power",        "name": "Power supply",                             "impact": "Repeated power cuts can damage the clinic data." },
         { "key": "vm",           "name": "Container engine (Podman)",                "impact": "No clinic application can run until this is fixed." },
         { "key": "containers",   "name": "Clinic services (containers)",             "impact": "One or more clinic services are stopped." },
-        { "key": "disk",         "name": "Disk space",                               "impact": "When the disk is full, records cannot be saved." }
+        { "key": "disk",         "name": "Disk space",                               "impact": "When the disk is full, records cannot be saved." },
+        { "key": "mem_mac",      "name": "Computer memory",                          "impact": "The clinic system slows down, and services may be stopped." },
+        { "key": "mem_vm",       "name": "Container engine memory",                  "impact": "Clinic services may be stopped by the system." },
+        { "key": "mem_containers","name": "Clinic services memory",                  "impact": "A service at its memory limit is restarted, and its screens fail meanwhile." },
+        { "key": "mem_databases","name": "Database memory (MySQL, PostgreSQL)",      "impact": "The computer may slow down." }
       ]
     }
   ]

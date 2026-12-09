@@ -3,7 +3,7 @@
 #
 #  1. Node.js (Homebrew) and Uptime Kuma at the version pinned in versions.env, under runtime/
 #  2. config.env with generated admin password and push secret (kept if it already exists)
-#  3. LaunchAgents: Kuma (always on), checks (every minute), backups (hourly check, every BACKUP_INTERVAL_HOURS)
+#  3. LaunchAgents: Kuma (always on), checks (every minute)
 #  4. Kuma admin user, settings, monitors and the status page
 #  5. A "Clinic System Status" shortcut on the Desktop
 #
@@ -38,7 +38,7 @@ chmod 600 config.env
 # The clinic installer (task 095) passes its clinic folder.
 [[ -z "${BAHMNI_CLINIC_DIR:-}" ]] || setval CLINIC_DIR "$BAHMNI_CLINIC_DIR"
 CLINIC_DIR="$(val CLINIC_DIR)"; CLINIC_DIR="${CLINIC_DIR:-$HOME/bahmni-local/clinic}"
-[[ -f "$CLINIC_DIR/.env" ]] || echo "WARNING: $CLINIC_DIR/.env not found - database checks and backups will fail. Set CLINIC_DIR in config.env."
+[[ -f "$CLINIC_DIR/.env" ]] || echo "WARNING: $CLINIC_DIR/.env not found - database checks will fail. Set CLINIC_DIR in config.env."
 
 # ------------------------------------------------------------------ node ----
 NODE_BIN="$(val NODE_BIN)"; NODE_BIN="${NODE_BIN:-/opt/homebrew/opt/$NODE_FORMULA/bin/node}"
@@ -67,7 +67,7 @@ fi
 mkdir -p runtime/data runtime/state runtime/logs
 say "Patching Uptime Kuma (status page refreshes its banner by itself)"
 "$NODE_BIN" "$DIR/bin/patch-kuma.mjs" "$KUMA_DIR" || echo "WARNING: patch did not apply; the banner will need a manual page reload to update."
-chmod +x bin/bahmni-check bin/bahmni-heal bin/bahmni-backup bin/run-kuma.sh bin/kuma-provision.mjs bin/patch-kuma.mjs
+chmod +x bin/bahmni-check bin/bahmni-heal bin/run-kuma.sh bin/kuma-provision.mjs bin/patch-kuma.mjs
 
 # ------------------------------------------------------------ launchd ----
 AGENTS="$HOME/Library/LaunchAgents"
@@ -96,7 +96,9 @@ PY
 }
 say "Installing LaunchAgents"
 render kuma   "$DIR/bin/run-kuma.sh"   $'\t<key>KeepAlive</key>\n\t<true/>'
-render backup "$DIR/bin/bahmni-backup" $'\t<key>StartInterval</key>\n\t<integer>3600</integer>'
+# Backups belong to the clinic (bahmni-local: scripts/backup-databases.sh, LaunchDaemon com.bahmni.backup).
+launchctl bootout "gui/$UID/org.bahmni.monitoring.backup" 2>/dev/null || true
+rm -f "$AGENTS/org.bahmni.monitoring.backup.plist"
 
 # ------------------------------------------------------------ provision ----
 URL="http://$(val KUMA_HOST):$(val KUMA_PORT)"
