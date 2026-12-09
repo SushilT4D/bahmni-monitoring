@@ -26,7 +26,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (  # noqa: E402
-    PROJECT_DIR, STATE_DIR, Config, load_json, load_monitors, log, push_token, run, save_json,
+    PROJECT_DIR, STATE_DIR, Config, db_dir, load_json, load_monitors, log, log_tail, mysql, postgres_log, psql,
+    push_token, run, save_json,
 )
 import heal  # noqa: E402
 
@@ -411,42 +412,24 @@ def check_mem_mac(ctx):
 # --------------------------------------------------------------- databases ----
 
 def check_mysql(ctx):
-    name = ctx.cfg.get("MYSQL_CONTAINER", "bahmni-bahmni-mysql-1")
-    dep = needs_container(ctx, name, "The patient database")
-    if dep:
-        return dep
     t0 = time.time()
-    rc, out, err = run(["podman", "exec", "-e", "MYSQL_PWD", name, "mysql", "-uroot", "-N", "-e", "SELECT 1"], 25,
-                       env={"MYSQL_PWD": ctx.cfg.get("MYSQL_ROOT_PASSWORD", "")})
+    rc, out, err = mysql(ctx.cfg, "SELECT 1")
     ms = int((time.time() - t0) * 1000)
     if rc == 0 and out.strip() == "1":
         return ok("Accepting connections.", ping=ms)
-    _, logs, logs_err = run(["podman", "logs", "--since", "15m", name], 20)
-    errors = [l for l in (logs + logs_err).splitlines() if "[ERROR]" in l]
+    errors = [l for l in log_tail(db_dir(ctx.cfg) / "mysqld.err").splitlines() if "[ERROR]" in l]
     return bad("Not accepting connections ({}).".format((err or out).strip().splitlines()[-1][:120] if (err or out).strip() else "no response"),
                CALL_SUPPORT, detail=errors[-1][:300] if errors else "")
 
 
-def psql(ctx, sql, db="postgres", timeout=25):
-    name = ctx.cfg.get("POSTGRES_CONTAINER", "bahmni-bahmni-postgres-1")
-    user = ctx.cfg.get("POSTGRES_SUPERUSER", "postgres")
-    return run(["podman", "exec", "-e", "PGPASSWORD", name, "psql", "-U", user, "-d", db, "-Atc", sql], timeout,
-               env={"PGPASSWORD": ctx.cfg.get("POSTGRES_SUPERUSER_PASSWORD", "")})
-
-
 def check_postgres(ctx):
-    name = ctx.cfg.get("POSTGRES_CONTAINER", "bahmni-bahmni-postgres-1")
-    dep = needs_container(ctx, name, "The billing and lab database")
-    if dep:
-        return dep
     t0 = time.time()
-    rc, out, err = psql(ctx, "SELECT 1")
+    rc, out, err = psql(ctx.cfg, "SELECT 1")
     ms = int((time.time() - t0) * 1000)
     if rc == 0 and out.strip() == "1":
         ctx.pg_ok = True
         return ok("Accepting connections.", ping=ms)
-    _, logs, logs_err = run(["podman", "logs", "--since", "15m", name], 20)
-    fatal = [l for l in (logs + logs_err).splitlines() if "PANIC" in l or "FATAL" in l]
+    fatal = [l for l in log_tail(postgres_log(ctx.cfg)).splitlines() if "PANIC" in l or "FATAL" in l]
     return bad("Not accepting connections.", CALL_SUPPORT, detail=fatal[-1][:300] if fatal else err.strip()[:300])
 
 
@@ -474,7 +457,7 @@ def check_slots(ctx):
     if not ctx.pg_ok:
         return Result(DOWN, "Not checked: the PostgreSQL database is not available.",
                       "See 'Billing and lab database (PostgreSQL)'.", dependent=True)
-    rc, out, err = psql(ctx, "SELECT slot_name, active, COALESCE(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn),0)"
+    rc, out, err = psql(ctx.cfg, "SELECT slot_name, active, COALESCE(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn),0)"
                              " FROM pg_replication_slots")
     if rc != 0:
         return bad("Cannot read the sync slots ({}).".format(err.strip()[:100]))

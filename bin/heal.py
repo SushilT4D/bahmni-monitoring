@@ -9,7 +9,8 @@ Called by bahmni-check after every run, under the same lock. Each remedy:
 Remedies:
   pg_slot_file    PostgreSQL will not start: "replication slot file pg_replslot/<slot>/state" is corrupt
                   (power cut while it was being written). The slot directory is moved out of PGDATA into the
-                  volume root and Postgres is started again. The slot is lost; the next remedy recreates it.
+                  clinic's db folder, and launchd starts Postgres again by itself (com.bahmni.postgres keeps it
+                  alive). The slot is lost; the next remedy recreates it.
   missing_slot    A Debezium PostgreSQL source task FAILED because its stored offset points into a slot that
                   no longer exists. The offset is saved to BACKUP_DIR, the connector is stopped, its offset
                   deleted and the connector resumed, so Debezium creates the slot again. The time between the
@@ -27,7 +28,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-from common import STATE_DIR, log, run
+from common import STATE_DIR, db_dir, log, log_tail, postgres_log, psql, run
 
 HEAL_WINDOW_S = 6 * 3600
 SHOW_FOR_S = 24 * 3600
@@ -99,45 +100,31 @@ def plan_pg_slot_file(ctx, results):
     r = results.get("db_postgres")
     if not r or r.status != "down" or r.dependent:
         return []
-    name = ctx.cfg.get("POSTGRES_CONTAINER", "bahmni-bahmni-postgres-1")
-    _, out, err = run(["podman", "logs", "--since", "15m", name], 20)
-    slots = sorted({m.group(1) for m in SLOT_FILE_RE.finditer(out + err)})
+    tail = "\n".join(log_tail(postgres_log(ctx.cfg)).splitlines()[-200:])
+    slots = sorted({m.group(1) for m in SLOT_FILE_RE.finditer(tail)})
     return [("pg_slot_file", s) for s in slots]
 
 
 def do_pg_slot_file(ctx, slot, act):
-    name = ctx.cfg.get("POSTGRES_CONTAINER", "bahmni-bahmni-postgres-1")
-    rc, out, _ = run(["podman", "inspect", name, "--format",
-                      '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}'], 20)
-    vol = out.strip()
-    if rc != 0 or not vol:
-        act.step("cannot find the PostgreSQL data volume; giving up")
+    base = db_dir(ctx.cfg)
+    src = base / "postgres" / "pg_replslot" / slot
+    dst = base / "{}.corrupt-{}".format(slot, datetime.now().strftime("%Y%m%d-%H%M%S"))
+    if not src.is_dir():
+        act.step("no slot directory {}; giving up".format(src))
         return False
-    rc, out, _ = run(["podman", "volume", "inspect", vol, "--format", "{{.Mountpoint}}"], 20)
-    data = out.strip()
-    if rc != 0 or not data.endswith("/_data"):
-        act.step("unexpected volume mountpoint {!r}; giving up".format(data))
+    try:
+        src.rename(dst)
+    except OSError as e:
+        act.step("slot directory not moved ({}); giving up".format(e))
         return False
-    src = "{}/pg_replslot/{}".format(data, slot)
-    dst = "{}/{}.corrupt-{}".format(data[:-len("/_data")], slot, datetime.now().strftime("%Y%m%d-%H%M%S"))
-    run(["podman", "stop", "-t", "10", name], 60)
-    act.step("stopped {}".format(name))
-    rc, out, err = run(["podman", "machine", "ssh", "sudo test -d {0} && sudo mv -n {0} {1} && echo moved".format(src, dst)], 60)
-    if "moved" not in out:
-        act.step("slot directory not moved ({}); starting PostgreSQL again".format((err or out).strip()[:200] or "not found"))
-        run(["podman", "start", name], 60)
-        return False
-    act.step("moved the damaged slot out of PGDATA to {} (VM path, kept for support)".format(dst))
-    run(["podman", "start", name], 60)
+    act.step("moved the damaged slot out of PGDATA to {} (kept for support)".format(dst))
     good = wait_for(lambda: psql_ok(ctx), 120)
     act.step("PostgreSQL {}".format("is accepting connections again" if good else "did not come back within 2 minutes"))
     return bool(good)
 
 
 def psql_ok(ctx):
-    name = ctx.cfg.get("POSTGRES_CONTAINER", "bahmni-bahmni-postgres-1")
-    rc, out, _ = run(["podman", "exec", name, "psql", "-U", ctx.cfg.get("POSTGRES_SUPERUSER", "postgres"),
-                      "-Atc", "SELECT 1"], 15)
+    rc, out, _ = psql(ctx.cfg, "SELECT 1", timeout=15)
     return rc == 0 and out.strip() == "1"
 
 
@@ -149,9 +136,8 @@ def connector_status(cfg):
 
 
 def current_slots(ctx):
-    name = ctx.cfg.get("POSTGRES_CONTAINER", "bahmni-bahmni-postgres-1")
-    rc, out, _ = run(["podman", "exec", name, "psql", "-U", ctx.cfg.get("POSTGRES_SUPERUSER", "postgres"),
-                      "-Atc", "SELECT slot_name || '|' || CASE WHEN active THEN 't' ELSE 'f' END FROM pg_replication_slots"], 20)
+    rc, out, _ = psql(ctx.cfg, "SELECT slot_name || '|' || CASE WHEN active THEN 't' ELSE 'f' END FROM pg_replication_slots",
+                      timeout=20)
     if rc != 0:
         return None
     return dict(l.split("|", 1) for l in out.split() if "|" in l)

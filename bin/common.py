@@ -77,6 +77,46 @@ class Config:
         return "http://{}:{}".format(self.get("KUMA_HOST", "127.0.0.1"), self.get("KUMA_PORT", "3001"))
 
 
+# ------------------------------------------------------- clinic databases ----
+# MySQL and Postgres run on the Mac (Homebrew formulas pinned in the clinic's sync/versions.env, data and sockets in
+# <clinic>/db, LaunchDaemons com.bahmni.mysql and com.bahmni.postgres). Postgres trusts its socket, whose directory
+# only the clinic's user can reach; MySQL's root password comes from the clinic's .env.
+
+def db_dir(cfg):
+    return Path(cfg.get("DB_DIR") or str(cfg.clinic_dir / "db"))
+
+
+def db_formula(cfg, key, default):
+    pins = parse_env_file(cfg.clinic_dir.parent / "sync" / "versions.env")
+    return (pins.get(key) or default).split("#")[0].strip()
+
+
+def mysql(cfg, sql, timeout=25):
+    exe = "/opt/homebrew/opt/{}/bin/mysql".format(db_formula(cfg, "CLINIC_MYSQL_FORMULA", "mysql@8.0"))
+    return run([exe, "--socket={}".format(db_dir(cfg) / "mysql.sock"), "-uroot", "-N", "-B", "-e", sql], timeout,
+               env={"MYSQL_PWD": cfg.get("MYSQL_ROOT_PASSWORD", "")})
+
+
+def psql(cfg, sql, db="postgres", timeout=25):
+    exe = "/opt/homebrew/opt/{}/bin/psql".format(db_formula(cfg, "CLINIC_POSTGRES_FORMULA", "postgresql@16"))
+    return run([exe, "-h", str(db_dir(cfg)), "-U", "postgres", "-d", db, "-X", "-Atc", sql], timeout)
+
+
+def log_tail(path, max_bytes=200000):
+    """The last part of a log file as text; empty when it cannot be read."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - max_bytes))
+            return f.read().decode(errors="replace")
+    except OSError:
+        return ""
+
+
+def postgres_log(cfg):
+    return Path.home() / "Library" / "Logs" / "bahmni-postgres.err"
+
+
 def push_token(secret, key):
     """Deterministic Kuma push token per monitor; must match bin/kuma-provision.mjs."""
     return hashlib.sha256("{}:{}".format(secret, key).encode()).hexdigest()[:32]

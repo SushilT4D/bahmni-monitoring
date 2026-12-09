@@ -36,7 +36,7 @@ own `.env` (`CLINIC_DIR`), so they are never copied into this project.
 | Container engine (Podman) | VM stopped, not responding, stuck starting for over `VM_START_TIMEOUT_MIN` (5) min, or the VM console log shows emergency mode or XFS corruption |
 | Clinic services (containers) | A container with restart policy `always`/`unless-stopped` is stopped, unhealthy, or restarted 3+ times in 15 min |
 | Disk space | Mac has under `HOST_DISK_MIN_FREE_GB` (20) free, or VM disk is over `VM_DISK_MAX_USED_PCT` (85 %) used |
-| Patient database (MySQL), Billing and lab database (PostgreSQL) | `SELECT 1` fails. The message includes the last ERROR/PANIC log line |
+| Patient database (MySQL), Billing and lab database (PostgreSQL) | `SELECT 1` over the clinic's socket in `<clinic>/db` fails (both run on the Mac, not in Podman). The message includes the last ERROR/PANIC log line |
 | Database sync slots | A `slot.name` from the clinic's `connectors/*.json` is missing, or holds over `SLOT_MAX_LAG_GB` (5) of WAL |
 | Change capture (Kafka Connect) | REST API down, a connector from `connectors/*.json` not registered, or a connector/task not RUNNING |
 | Sync to central server (MirrorMaker) | Container stopped, authentication errors in the last 10 min, or central server unreachable for `UPSTREAM_OFFLINE_ALERT_HOURS` (24). Shorter outages are shown green with a note, because records queue locally |
@@ -84,7 +84,7 @@ and are listed on the status page for 24 hours.
 
 | Failure | Signature | Repair | Limit |
 |---|---|---|---|
-| PostgreSQL will not start: damaged replication slot file (power cut) | PostgreSQL check red twice, and `PANIC/FATAL: replication slot file "pg_replslot/<slot>/state"` in the last 15 min of its log | Stop Postgres, move `pg_replslot/<slot>` to `<volume>/<slot>.corrupt-<time>` in the VM, start Postgres | 1 per slot / 6h |
+| PostgreSQL will not start: damaged replication slot file (power cut) | PostgreSQL check red twice, and `PANIC/FATAL: replication slot file "pg_replslot/<slot>/state"` in the last lines of `~/Library/Logs/bahmni-postgres.err` | Move `pg_replslot/<slot>` to `<clinic>/db/<slot>.corrupt-<time>`; launchd starts Postgres again by itself | 1 per slot / 6h |
 | Debezium source task FAILED because its slot is gone | Task trace contains `trying to read change stream starting at` and the connector's `slot.name` is missing from `pg_replication_slots` | Save the offset to `$BACKUP_DIR/sync-offsets/`, stop the connector, delete its offset, resume (Debezium recreates the slot), check the slot is active | 1 per connector / 6h |
 | Any other FAILED Kafka Connect task | Task state FAILED | `POST /connectors/<name>/restart?includeTasks=true&onlyFailed=true` | 3 per connector / 6h |
 | OpenMRS cannot start: empty `tomcat/conf/web.xml` | OpenMRS check red twice, and `web.xml` has no `</web-app>` | Keep the damaged file as `web.xml.broken`, copy `web.xml` from the container's image, restart | 2 / 6h |
