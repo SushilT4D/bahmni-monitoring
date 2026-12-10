@@ -2,39 +2,47 @@
   "statusPage": {
     "title": "Clinic System Status"
   },
+  "retired": ["mem_databases", "mem_containers"],
   "groups": [
     {
       "name": "Clinic applications",
       "monitors": [
-        { "key": "app_bahmni",   "name": "Bahmni screens (registration, clinical)", "impact": "Staff cannot open Bahmni screens." },
-        { "key": "app_openmrs",  "name": "Patient records (OpenMRS)",               "impact": "Patient records cannot be searched, opened or saved." },
-        { "key": "app_odoo",     "name": "Billing and pharmacy (Odoo)",             "impact": "Billing, pharmacy and stock screens are unavailable." },
-        { "key": "app_openelis", "name": "Laboratory (OpenELIS)",                   "impact": "Lab orders and results cannot be entered." },
-        { "key": "app_lab",      "name": "Lab results screen (Bahmni Lab)",         "impact": "The Bahmni lab results screen is unavailable." }
+        { "key": "app_bahmni",   "name": "Bahmni screens (registration, clinical)", "impact": "Staff cannot open Bahmni screens.", "red": "the Bahmni screens do not load." },
+        { "key": "app_openmrs",  "name": "Patient records (OpenMRS)",               "impact": "Patient records cannot be searched, opened or saved.", "red": "OpenMRS does not answer." },
+        { "key": "app_odoo",     "name": "Billing and pharmacy (Odoo)",             "impact": "Billing, pharmacy and stock screens are unavailable.", "red": "the Odoo login page does not load." },
+        { "key": "app_openelis", "name": "Laboratory (OpenELIS)",                   "impact": "Lab orders and results cannot be entered.", "red": "the OpenELIS page does not load." },
+        { "key": "app_lab",      "name": "Lab results screen (Bahmni Lab)",         "impact": "The Bahmni lab results screen is unavailable.", "red": "the Bahmni Lab page does not load." }
       ]
     },
     {
       "name": "Data and sync",
       "monitors": [
-        { "key": "db_mysql",     "name": "Patient database (MySQL)",                 "impact": "Patient records cannot be read or saved." },
-        { "key": "db_postgres",  "name": "Billing and lab database (PostgreSQL)",    "impact": "Billing and lab data cannot be read or saved." },
-        { "key": "sync_cdc",     "name": "Change capture (Kafka Connect)",           "impact": "New records are not being queued for sync to the central server." },
-        { "key": "sync_slots",   "name": "Database sync slots",                      "impact": "Some changes may not be captured for sync, or the disk may fill up." },
-        { "key": "sync_upstream","name": "Sync to central server (MirrorMaker)",     "impact": "Records are not reaching the central server. They are kept here and sent later." },
-        { "key": "backup",       "name": "Local database backups",                   "impact": "If the system is damaged, recent records could be lost." }
+        { "key": "db_mysql",     "name": "Patient database (MySQL)",                 "impact": "Patient records cannot be read or saved.", "red": "MySQL does not accept connections." },
+        { "key": "db_postgres",  "name": "Billing and lab database (PostgreSQL)",    "impact": "Billing and lab data cannot be read or saved.", "red": "PostgreSQL does not accept connections." },
+        { "key": "sync_cdc",     "name": "Change capture (Kafka Connect)",           "impact": "New records are not being queued for sync to the central server.", "red": "Kafka Connect does not answer, or a sync connector has stopped." },
+        { "key": "sync_slots",   "name": "Database sync slots",                      "impact": "Some changes may not be captured for sync, or the disk may fill up.", "red": "a sync slot is missing, or its backlog reaches {SLOT_MAX_LAG_GB:5} GB." },
+        { "key": "sync_upstream","name": "Sync to central server (MirrorMaker)",     "impact": "Records are not reaching the central server. They are kept here and sent later.", "red": "the central server refuses this clinic's login, or cannot be reached for {UPSTREAM_OFFLINE_ALERT_HOURS:24} hours." },
+        { "key": "backup",       "name": "Local database backups",                   "impact": "If the system is damaged, recent records could be lost.", "red": "a backup fails, or no backup has finished for about 2½ hours during backup hours ({BACKUP_HOURS:7-18})." }
       ]
     },
     {
       "name": "This computer",
       "monitors": [
-        { "key": "power",        "name": "Power supply",                             "impact": "Repeated power cuts can damage the clinic data." },
-        { "key": "vm",           "name": "Container engine (Podman)",                "impact": "No clinic application can run until this is fixed." },
-        { "key": "containers",   "name": "Clinic services (containers)",             "impact": "One or more clinic services are stopped." },
-        { "key": "disk",         "name": "Disk space",                               "impact": "When the disk is full, records cannot be saved." },
-        { "key": "mem_mac",      "name": "Computer memory",                          "impact": "The clinic system slows down, and services may be stopped." },
-        { "key": "mem_vm",       "name": "Container engine memory",                  "impact": "Clinic services may be stopped by the system." },
-        { "key": "mem_containers","name": "Clinic services memory",                  "impact": "A service at its memory limit is restarted, and its screens fail meanwhile." },
-        { "key": "mem_databases","name": "Database memory (MySQL, PostgreSQL)",      "impact": "The computer may slow down." }
+        { "key": "power",        "name": "Power supply",                             "impact": "Repeated power cuts can damage the clinic data.", "red": "the computer shuts down unexpectedly {POWER_LOSS_ALERT_COUNT:3} times within 24 hours." },
+        { "key": "vm",           "name": "Podman",                                   "impact": "No clinic application can run until this is fixed.", "red": "Podman is stopped, does not respond, or takes over {VM_START_TIMEOUT_MIN:5} minutes to start." },
+        { "key": "containers",   "name": "Clinic services (containers)",             "impact": "One or more clinic services are stopped.", "red": "a clinic service is stopped, unhealthy, or restarts 3 times within 15 minutes." },
+        { "key": "disk",         "name": "Disk space",                               "impact": "When the disk is full, records cannot be saved.", "red": "the computer has less than {HOST_DISK_MIN_FREE_GB:20} GB free, or Podman's disk is {VM_DISK_MAX_USED_PCT:85}% full." },
+        { "key": "mem_mac",      "name": "Computer memory",                          "impact": "The clinic system slows down, and services may be stopped.", "red": "less than {MAC_MEM_MIN_FREE_PCT:10}% of memory is free, or more than {MAC_SWAP_MAX_GB:4} GB is swapped to disk." },
+        { "key": "mem_vm",       "name": "Podman memory",                            "impact": "Clinic services may be stopped by the system.", "red": "Podman has less than {VM_MEM_MIN_AVAILABLE_MB:500} MB of memory available." },
+        { "key": "mem_mysql",    "name": "MySQL memory",                             "impact": "The computer may slow down.", "red": "MySQL uses more than {MYSQL_MEM_MAX_MB:2048} MB." },
+        { "key": "mem_postgres", "name": "PostgreSQL memory",                        "impact": "The computer may slow down.", "red": "PostgreSQL uses more than {POSTGRES_MEM_MAX_MB:2048} MB." },
+        { "key": "mem_openmrs", "name": "OpenMRS memory", "impact": "At its memory limit it is restarted, and its screens or sync stop meanwhile.", "red": "OpenMRS uses {CONTAINER_MEM_MAX_PCT:90}% of its {OPENMRS_MEM_LIMIT:6g|size} memory limit." },
+        { "key": "mem_odoo", "name": "Odoo memory", "impact": "At its memory limit it is restarted, and its screens or sync stop meanwhile.", "red": "Odoo uses {CONTAINER_MEM_MAX_PCT:90}% of its {ODOO_MEM_LIMIT:1g|size} memory limit." },
+        { "key": "mem_odoo_connect", "name": "Odoo Connect memory", "impact": "At its memory limit it is restarted, and its screens or sync stop meanwhile.", "red": "Odoo Connect uses {CONTAINER_MEM_MAX_PCT:90}% of its {ODOO_CONNECT_MEM_LIMIT:768m|size} memory limit." },
+        { "key": "mem_openelis", "name": "OpenELIS memory", "impact": "At its memory limit it is restarted, and its screens or sync stop meanwhile.", "red": "OpenELIS uses {CONTAINER_MEM_MAX_PCT:90}% of its {OPENELIS_MEM_LIMIT:1536m|size} memory limit." },
+        { "key": "mem_kafka", "name": "Kafka memory", "impact": "At its memory limit it is restarted, and its screens or sync stop meanwhile.", "red": "Kafka uses {CONTAINER_MEM_MAX_PCT:90}% of its {KAFKA_MEM_LIMIT:1536m|size} memory limit." },
+        { "key": "mem_kafka_connect", "name": "Kafka Connect memory", "impact": "At its memory limit it is restarted, and its screens or sync stop meanwhile.", "red": "Kafka Connect uses {CONTAINER_MEM_MAX_PCT:90}% of its {KAFKA_CONNECT_MEM_LIMIT:1536m|size} memory limit." },
+        { "key": "mem_mirrormaker", "name": "MirrorMaker memory", "impact": "At its memory limit it is restarted, and its screens or sync stop meanwhile.", "red": "MirrorMaker uses {CONTAINER_MEM_MAX_PCT:90}% of its {MM2_MEM_LIMIT:1280m|size} memory limit." }
       ]
     }
   ]

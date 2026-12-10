@@ -33,17 +33,17 @@ own `.env` (`CLINIC_DIR`), so they are never copied into this project.
 | Check | Red when |
 |---|---|
 | Power supply | `POWER_LOSS_ALERT_COUNT` (3) or more unclean shutdowns in 24 h, from `last` |
-| Container engine (Podman) | VM stopped, not responding, stuck starting for over `VM_START_TIMEOUT_MIN` (5) min, or the VM console log shows emergency mode or XFS corruption |
+| Podman | VM stopped, not responding, stuck starting for over `VM_START_TIMEOUT_MIN` (5) min, or the VM console log shows emergency mode or XFS corruption |
 | Clinic services (containers) | A container with restart policy `always`/`unless-stopped` is stopped, unhealthy, or restarted 3+ times in 15 min |
 | Disk space | Mac has under `HOST_DISK_MIN_FREE_GB` (20) free, or VM disk is over `VM_DISK_MAX_USED_PCT` (85 %) used |
 | Patient database (MySQL), Billing and lab database (PostgreSQL) | `SELECT 1` over the clinic's socket in `<clinic>/db` fails (both run on the Mac, not in Podman). The message includes the last ERROR/PANIC log line |
 | Database sync slots | A `slot.name` from the clinic's `connectors/*.json` is missing, or holds over `SLOT_MAX_LAG_GB` (5) of WAL |
 | Change capture (Kafka Connect) | REST API down, a connector from `connectors/*.json` not registered, or a connector/task not RUNNING |
 | Sync to central server (MirrorMaker) | Container stopped, authentication errors in the last 10 min, or central server unreachable for `UPSTREAM_OFFLINE_ALERT_HOURS` (24). Shorter outages are shown green with a note, because records queue locally |
-| Local database backups | No complete backup newer than `1.5 × BACKUP_INTERVAL_HOURS + 1` hours |
+| Local database backups | The last backup failed (`BACKUP_DIR/LAST_ERROR`), or none since the last hour within `BACKUP_HOURS` that is 90 minutes past |
 | Bahmni, OpenMRS, Odoo, OpenELIS, Bahmni Lab | HTTP check through the clinic proxy fails |
 
-If the container engine is down, dependent checks are red with "Not available: the container engine is not
+If Podman is down, dependent checks are red with "Not available: Podman is not
 running". The banner lists the root cause first. No notifications are sent while the VM is still booting.
 
 ## Install / update

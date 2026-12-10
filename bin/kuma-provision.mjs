@@ -51,6 +51,16 @@ const RETENTION = parseInt(get("KUMA_RETENTION_DAYS", "60"), 10);
 const PUSH_INTERVAL = parseInt(get("PUSH_INTERVAL_SECONDS", "180"), 10);
 const SLACK_WEBHOOK_URL = get("SLACK_WEBHOOK_URL", "");
 const SLACK_NAME = "Slack (bahmni-monitoring)";
+const RED_TAG = "Red when";   // the tag that puts each check's red condition under its name on the status page
+// "{KEY:default}" in a monitors.json condition becomes the threshold the checks use; "{KEY:default|size}" reads
+// a compose memory size (6g, 1536m) and writes it as GB.
+const asSize = (v) => {
+    const m = /^([\d.]+)\s*([kmg]?)b?$/i.exec(String(v).trim());
+    if (!m) return v;
+    const gb = parseFloat(m[1]) / { "": 1024 ** 3, k: 1024 ** 2, m: 1024, g: 1 }[m[2].toLowerCase()];
+    return `${Number.isInteger(gb) ? gb : gb.toFixed(1)} GB`;
+};
+const fillIn = (text) => text.replace(/\{(\w+):([^}|]*)(\|size)?\}/g, (_, k, d, size) => (size ? asSize(get(k, d)) : get(k, d)));
 const CLINIC_SLUG = get("BHS_LOCATION", "clinic");
 const CLINIC_NAME = CLINIC_SLUG.charAt(0).toUpperCase() + CLINIC_SLUG.slice(1);
 // One line per alert: Kuma's default repeats the monitor name; status and name come from Kuma, the text from bahmni-check.
@@ -144,6 +154,15 @@ async function provision() {
             console.log("slack alerts: none (SLACK_WEBHOOK_URL is not set)");
         }
 
+        // Monitors of checks monitors.json retires: nothing pushes to them any more, so they would turn red.
+        for (const key of defs.retired || []) {
+            const mon = existing.find((x) => x.pushToken === token(key));
+            if (mon) { await must(socket, "deleteMonitor", mon.id); console.log(`removed retired monitor: ${mon.name}`); }
+        }
+
+        const tags = (await must(socket, "getTags")).tags;
+        const redTag = tags.find((t) => t.name === RED_TAG) || (await must(socket, "addTag", { name: RED_TAG, color: "#6e7781" })).tag;
+
         // Push monitors, one per check.
         const publicGroupList = [];
         for (const group of defs.groups) {
@@ -158,7 +177,14 @@ async function provision() {
                     mon = { id: res.monitorID, name: m.name };
                     console.log(`added monitor: ${m.name}`);
                 } else if (mon.name !== m.name) {
-                    console.log(`note: monitor ${mon.id} is named '${mon.name}' (monitors.json says '${m.name}'); rename it in the UI`);
+                    await must(socket, "editMonitor", { ...mon, name: m.name });
+                    console.log(`renamed monitor: ${mon.name} -> ${m.name}`);
+                }
+                const want = fillIn(m.red || "");
+                const have = (mon.tags || []).filter((x) => x.tag_id === redTag.id);
+                if (!(have.length === 1 && have[0].value === want)) {
+                    for (const x of have) await must(socket, "deleteMonitorTag", redTag.id, mon.id, x.value);
+                    if (want) await must(socket, "addMonitorTag", redTag.id, mon.id, want);
                 }
                 monitorList.push({ id: mon.id });
             }
@@ -179,6 +205,7 @@ async function provision() {
             description: defs.statusPage.description || "",
             autoRefreshInterval: 30,
             showPoweredBy: false,
+            showTags: true,
             footerText: "bahmni-monitoring - checks run every minute on this computer.",
             customCSS: readFileSync(join(PROJECT_DIR, "status-page.css"), "utf8"),
             domainNameList: page.config.domainNameList || [],

@@ -71,8 +71,8 @@ def bad(summary, action=CALL_SUPPORT, detail=""):
 def needs_vm(ctx):
     if ctx.vm_ok:
         return None
-    return Result(DOWN, "Not available: the container engine is not running.",
-                  "See 'Container engine (Podman)' above.", dependent=True)
+    return Result(DOWN, "Not available: Podman is not running.",
+                  "See 'Podman' above.", dependent=True)
 
 
 def needs_container(ctx, name, label):
@@ -97,6 +97,8 @@ class Context:
         self.vm_booting = False
         self.containers = {}
         self.pg_ok = False
+        self.mem_stats = None
+        self.mem_stats_error = ""
 
 
 # ---------------------------------------------------------------- machine ----
@@ -194,7 +196,7 @@ def check_vm(ctx):
     log_path = console_log_path(name)
     marker = console_shows_emergency(log_path)
     damaged = bad(
-        "The container engine's disk is damaged and it cannot start (console shows: '{}').".format(marker),
+        "Podman's disk is damaged and it cannot start (console shows: '{}').".format(marker),
         "Do not keep restarting the computer. " + CALL_SUPPORT + " The disk needs a repair (xfs_repair) - "
         "see the bahmni-monitoring README, 'VM disk damaged'.",
         detail=str(log_path))
@@ -213,7 +215,7 @@ def check_vm(ctx):
     ctx.state.pop("vm_starting_since", None)
     if marker:
         return damaged
-    return bad("The container engine is stopped.",
+    return bad("Podman is stopped.",
                "It normally starts by itself after a restart. If this stays red for 5 minutes, restart the "
                "Mac mini once. If it is still red, " + CALL_SUPPORT.lower())
 
@@ -278,7 +280,7 @@ def check_disk(ctx):
         m = re.search(r"\s(\d+)%\s", out or "")
         if rc == 0 and m:
             pct = int(m.group(1))
-            vm_text = " Container engine disk: {}% used.".format(pct)
+            vm_text = " Podman disk: {}% used.".format(pct)
             vm_bad = pct >= ctx.cfg.int("VM_DISK_MAX_USED_PCT", 85)
     summary = "Computer: {:.0f} GB free.{}".format(free_gb, vm_text)
     if free_gb < min_free or vm_bad:
@@ -304,37 +306,60 @@ def gb(n):
     return "{:.1f} GB".format(n / 1024 ** 3)
 
 
-def check_mem_containers(ctx):
+def container_memory(ctx):
+    """podman stats, read once per run: {name: (used bytes, limit bytes)} for containers with a memory limit."""
+    if ctx.mem_stats is None:
+        ctx.mem_stats = {}
+        rc, out, err = run(["podman", "stats", "--no-stream", "--format", "json"], 30)
+        try:
+            stats = json.loads(out)
+        except ValueError:
+            ctx.mem_stats_error = err.strip()[:100] or "no answer"
+            return ctx.mem_stats
+        rows = []
+        for st in stats:
+            used, _, limit = (st.get("mem_usage") or "").partition("/")
+            u, l = size_bytes(used), size_bytes(limit)
+            if u is not None and l:
+                rows.append((st.get("name", "?"), u, l))
+        vm_total = max((l for _, _, l in rows), default=0)
+        # A container without a limit reports the whole machine as its limit.
+        ctx.mem_stats = {n: (u, l) for n, u, l in rows if l < vm_total * 0.95}
+    return ctx.mem_stats
+
+
+def service_memory(ctx, service, label, limit_key):
     dep = needs_vm(ctx)
     if dep:
         return dep
-    rc, out, err = run(["podman", "stats", "--no-stream", "--format", "json"], 30)
-    try:
-        stats = json.loads(out)
-    except ValueError:
-        return bad("Cannot read container memory ({}).".format(err.strip()[:100]))
-    max_pct = ctx.cfg.float("CONTAINER_MEM_MAX_PCT", 90)
-    rows, vm_total = [], 0
-    for s in stats:
-        used, _, limit = (s.get("mem_usage") or "").partition("/")
-        u, l = size_bytes(used), size_bytes(limit)
-        if u is None or not l:
-            continue
-        vm_total = max(vm_total, l)
-        rows.append((s.get("name", "?"), u, l))
-    # A container without a limit reports the whole machine as its limit.
-    limited = sorted(((u / l * 100, n, u, l) for n, u, l in rows if l < vm_total * 0.95), reverse=True)
-    if not limited:
-        return ok("No container has a memory limit.")
-    top = ", ".join("{} {:.0f}% of {}".format(n, p, gb(l)) for p, n, u, l in limited[:3])
-    over = [(p, n) for p, n, u, l in limited if p >= max_pct]
-    if over:
-        return bad("Near their memory limit: {}. Highest: {}.".format(", ".join(n for p, n in over), top),
-                   "A service at its limit is stopped and restarted by the system, and its screens fail "
-                   "meanwhile. " + CALL_SUPPORT + " (Support: raise its *_MEM_LIMIT in clinic/.env.)")
-    r = ok("Highest: {}.".format(top))
-    r.ping = round(limited[0][0])
+    stats = container_memory(ctx)
+    if ctx.mem_stats_error:
+        return bad("Cannot read the services' memory ({}).".format(ctx.mem_stats_error))
+    pattern = re.compile(r"(^|-){}(-\d+)?$".format(re.escape(service)))
+    found = [(u, l) for n, (u, l) in stats.items() if pattern.search(n)]
+    if not found:
+        return ok("{} is not running (see 'Clinic services').".format(label))
+    u, l = found[0]
+    pct = round(u / l * 100)
+    text = "{} uses {} of its {} limit ({}%).".format(label, gb(u), gb(l), pct)
+    if pct >= ctx.cfg.float("CONTAINER_MEM_MAX_PCT", 90):
+        return bad("Near its memory limit: " + text,
+                   "At its limit it is stopped and restarted by the system, and its screens fail meanwhile. "
+                   + CALL_SUPPORT + " (Support: raise {} in clinic/.env.)".format(limit_key))
+    r = ok(text)
+    r.ping = pct
     return r
+
+
+MEMORY_SERVICES = [
+    ("mem_openmrs", "openmrs", "OpenMRS", "OPENMRS_MEM_LIMIT"),
+    ("mem_odoo", "odoo", "Odoo", "ODOO_MEM_LIMIT"),
+    ("mem_odoo_connect", "odoo-connect", "Odoo Connect", "ODOO_CONNECT_MEM_LIMIT"),
+    ("mem_openelis", "openelis", "OpenELIS", "OPENELIS_MEM_LIMIT"),
+    ("mem_kafka", "kafka", "Kafka", "KAFKA_MEM_LIMIT"),
+    ("mem_kafka_connect", "kafka-connect", "Kafka Connect", "KAFKA_CONNECT_MEM_LIMIT"),
+    ("mem_mirrormaker", "mirrormaker-connect", "MirrorMaker", "MM2_MEM_LIMIT"),
+]
 
 
 def check_mem_vm(ctx):
@@ -344,12 +369,12 @@ def check_mem_vm(ctx):
     rc, out, err = run(["podman", "machine", "ssh", "grep -E '^(MemTotal|MemAvailable):' /proc/meminfo"], 25)
     kb = dict((k.rstrip(":"), int(v)) for k, v in re.findall(r"^(\w+:)\s+(\d+)", out or "", re.M))
     if rc != 0 or "MemTotal" not in kb or "MemAvailable" not in kb:
-        return bad("Cannot read the container engine's memory ({}).".format(err.strip()[:100]))
+        return bad("Cannot read Podman's memory ({}).".format(err.strip()[:100]))
     total, avail = kb["MemTotal"] * 1024, kb["MemAvailable"] * 1024
     used_pct = round((total - avail) / total * 100)
     text = "{} available of {} ({}% in use).".format(gb(avail), gb(total), used_pct)
     if avail / 1e6 < ctx.cfg.float("VM_MEM_MIN_AVAILABLE_MB", 500):
-        return bad("The container engine is almost out of memory: " + text,
+        return bad("Podman is almost out of memory: " + text,
                    "Services may be stopped by the system. " + CALL_SUPPORT)
     r = ok(text)
     r.ping = used_pct
@@ -375,37 +400,45 @@ def footprints(names):
     return total
 
 
-def check_mem_databases(ctx):
-    fp = footprints(["mysqld", "postgres"])
-    limits = {"mysqld": ctx.cfg.float("MYSQL_MEM_MAX_MB", 2048) * 1024 ** 2,
-              "postgres": ctx.cfg.float("POSTGRES_MEM_MAX_MB", 2048) * 1024 ** 2}
-    label = {"mysqld": "MySQL", "postgres": "PostgreSQL"}
-    missing = [label[k] for k in limits if k not in fp]
-    if missing:
-        return ok("Not running: {} (see the database checks above).".format(", ".join(missing)))
-    text = ", ".join("{} {} (expected under {})".format(label[k], gb(fp[k]), gb(limits[k])) for k in limits)
-    over = [label[k] for k in limits if fp[k] > limits[k]]
-    if over:
-        return bad("Using more memory than expected: " + text + ".",
+def mem_database(ctx, proc, label, key):
+    fp = footprints([proc])
+    limit = ctx.cfg.float(key, 2048) * 1024 ** 2
+    if proc not in fp:
+        return ok("{} is not running (see its database check).".format(label))
+    text = "{} uses {} (expected under {}).".format(label, gb(fp[proc]), gb(limit))
+    if fp[proc] > limit:
+        return bad("Using more memory than expected: " + text,
                    "Not urgent: the clinic keeps working, but the computer may slow down. " + CALL_SUPPORT)
-    r = ok(text + ".")
-    r.ping = round(fp["mysqld"] / limits["mysqld"] * 100)
+    r = ok(text)
+    r.ping = round(fp[proc] / limit * 100)
     return r
 
 
+def check_mem_mysql(ctx):
+    return mem_database(ctx, "mysqld", "MySQL", "MYSQL_MEM_MAX_MB")
+
+
+def check_mem_postgres(ctx):
+    return mem_database(ctx, "postgres", "PostgreSQL", "POSTGRES_MEM_MAX_MB")
+
+
 def check_mem_mac(ctx):
-    rc, level, _ = run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], 10)
+    # kern.memorystatus_level is macOS's own free-memory figure (memory_pressure's "System-wide memory free
+    # percentage"): it counts the file cache and compressible memory as free, unlike a plain "used" number.
+    rc, level, _ = run(["sysctl", "-n", "kern.memorystatus_level"], 10)
     rc2, swap, _ = run(["sysctl", "-n", "vm.swapusage"], 10)
     m = re.search(r"used = ([\d.]+)M", swap or "")
     swap_gb = float(m.group(1)) / 1024 if m else 0.0
-    level = (level or "").strip()
-    pressure = {"1": "normal", "2": "high", "4": "critical"}.get(level, "unknown")
-    text = "Memory pressure {}, {:.1f} GB swapped to disk.".format(pressure, swap_gb)
-    if level == "4" or swap_gb > ctx.cfg.float("MAC_SWAP_MAX_GB", 4):
-        return bad("This computer is short of memory. " + text,
+    try:
+        free_pct = int(level.strip())
+    except (ValueError, AttributeError):
+        return bad("Cannot read this computer's memory.")
+    text = "{}% of memory free, {:.1f} GB swapped to disk.".format(free_pct, swap_gb)
+    if free_pct < ctx.cfg.float("MAC_MEM_MIN_FREE_PCT", 10) or swap_gb > ctx.cfg.float("MAC_SWAP_MAX_GB", 4):
+        return bad("This computer is short of memory: " + text,
                    "Close programs other than the clinic system. If this stays red, " + CALL_SUPPORT.lower())
     r = ok(text)
-    r.ping = round(swap_gb * 10) / 10
+    r.ping = 100 - free_pct
     return r
 
 
@@ -575,24 +608,31 @@ def check_upstream(ctx):
 
 
 def check_backup(ctx):
-    root = Path(ctx.cfg.get("BACKUP_DIR", str(Path.home() / "bahmni-backups")))
-    sets = sorted(p for p in root.glob("*") if (p / "COMPLETE").is_file()) if root.is_dir() else []
-    interval = ctx.cfg.float("BACKUP_INTERVAL_HOURS", 6)
-    max_age = interval * 1.5 + 1
-    # The clinic's backup script (bahmni-local scripts/backup-databases.sh) leaves a failed run's reason here.
-    err = (root / "LAST_ERROR").read_text().strip() if (root / "LAST_ERROR").is_file() else ""
-    if not sets:
-        return bad("No complete database backup exists yet.{}".format(" Last attempt failed: " + err if err else ""),
-                   CALL_SUPPORT if err else "Wait for the first backup to finish (up to 15 minutes).")
-    newest = sets[-1]
-    age_h = (ctx.now - (newest / "COMPLETE").stat().st_mtime) / 3600
-    size_gb = sum(f.stat().st_size for s in sets for f in s.glob("*") if f.is_file()) / 1024 ** 3
-    text = "Last backup {} ({:.1f} hours ago). {} kept, {:.1f} GB in {}.".format(
-        datetime.fromtimestamp((newest / "COMPLETE").stat().st_mtime).strftime("%d %b %H:%M"), age_h, len(sets),
-        size_gb, root)
-    if age_h > max_age:
-        return bad("No new backup for {:.0f} hours. {}{}".format(age_h, text,
-                   " Last attempt failed: " + err if err else ""), CALL_SUPPORT)
+    # The clinic's backup script (bahmni-local scripts/backup-databases.sh) takes a restic snapshot every hour within
+    # BACKUP_HOURS and leaves BACKUP_DIR/LAST_OK (its summary) or BACKUP_DIR/LAST_ERROR (why it failed).
+    root = Path(ctx.cfg.get("BACKUP_DIR", str(Path.home() / "bahmni-backups"))).expanduser()
+    last_ok, last_err = root / "LAST_OK", root / "LAST_ERROR"
+    ok_t = last_ok.stat().st_mtime if last_ok.is_file() else 0
+    err = last_err.read_text().strip() if last_err.is_file() and last_err.stat().st_mtime > ok_t else ""
+    if err:
+        return bad("The last database backup failed: " + err)
+    if not ok_t:
+        return bad("No database backup exists yet.", "Wait for the first backup during clinic hours.")
+    try:
+        first, last = (int(x) for x in ctx.cfg.get("BACKUP_HOURS", "7-18").split("-"))
+    except ValueError:
+        first, last = 7, 18
+    # the latest hour a backup should have started, allowing it 90 minutes to run and launchd's timer to drift
+    due = datetime.fromtimestamp(ctx.now).replace(minute=0, second=0, microsecond=0) - timedelta(minutes=90)
+    for _ in range(48):
+        if first <= due.hour <= last:
+            break
+        due -= timedelta(hours=1)
+    when = datetime.fromtimestamp(ok_t)
+    text = "Last backup {} ({:.1f} hours ago): {}.".format(
+        when.strftime("%d %b %H:%M"), (ctx.now - ok_t) / 3600, last_ok.read_text().strip().split(" ", 2)[-1])
+    if when < due.replace(minute=0):
+        return bad("No new database backup since {}. {}".format(when.strftime("%d %b %H:%M"), text))
     return ok(text)
 
 
@@ -644,8 +684,12 @@ def check_app_lab(ctx):
 # Order matters: vm/containers/postgres set flags that later checks depend on.
 CHECKS = [
     ("power", check_power), ("vm", check_vm), ("containers", check_containers), ("disk", check_disk),
-    ("mem_mac", check_mem_mac), ("mem_vm", check_mem_vm), ("mem_containers", check_mem_containers),
-    ("mem_databases", check_mem_databases),
+    ("mem_mac", check_mem_mac), ("mem_vm", check_mem_vm),
+    ("mem_mysql", check_mem_mysql), ("mem_postgres", check_mem_postgres),
+] + [
+    (key, lambda ctx, s=service, l=label, k=limit_key: service_memory(ctx, s, l, k))
+    for key, service, label, limit_key in MEMORY_SERVICES
+] + [
     ("db_mysql", check_mysql), ("db_postgres", check_postgres), ("sync_slots", check_slots),
     ("sync_cdc", check_cdc), ("sync_upstream", check_upstream), ("backup", check_backup),
     ("app_bahmni", check_app_bahmni), ("app_openmrs", check_app_openmrs), ("app_odoo", check_app_odoo),

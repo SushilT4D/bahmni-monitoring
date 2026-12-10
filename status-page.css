@@ -26,3 +26,15 @@ body.dark .incident .bm-issue {
     color: #ffd8d3;
     border-left-color: #ff7b72;
 }
+
+/* Each check's "Red when" tag reads as a plain second line under its name. */
+.monitor-list .item .tag-wrapper {
+    background: none !important;
+    color: #57606a;
+    opacity: 1;
+    font-size: 0.85em !important;
+    padding: 0 !important;
+    margin: 0 !important;
+}
+.monitor-list .item .tag-wrapper .tag-text { white-space: normal; }
+body.dark .monitor-list .item .tag-wrapper { color: #8b949e; }
