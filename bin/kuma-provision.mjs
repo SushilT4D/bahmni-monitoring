@@ -42,7 +42,11 @@ const cfg = parseEnv(join(PROJECT_DIR, "config.env"));
 // The clinic's .env below config.env, as in bin/common.py: fleet-wide values such as SLACK_WEBHOOK_URL live there.
 const clinic = parseEnv(join(cfg.CLINIC_DIR || join(process.env.HOME || "", "bahmni-local", "clinic"), ".env"));
 const get = (k, d) => (cfg[k] !== undefined && cfg[k] !== "" ? cfg[k] : clinic[k] !== undefined && clinic[k] !== "" ? clinic[k] : d);
-const URL = `http://${get("KUMA_HOST", "127.0.0.1")}:${get("KUMA_PORT", "3001")}`;
+// KUMA_HOST is the address Kuma listens on: 0.0.0.0 is reached from this Mac at 127.0.0.1.
+const KUMA_LOCAL_HOST = ["0.0.0.0", "::"].includes(get("KUMA_HOST", "127.0.0.1")) ? "127.0.0.1" : get("KUMA_HOST", "127.0.0.1");
+const URL = `${get("KUMA_TLS_CERT") ? "https" : "http"}://${KUMA_LOCAL_HOST}:${get("KUMA_PORT", "3001")}`;
+// Node does not read the macOS keychain, so the clinic CA that signed Kuma's certificate is passed in.
+const KUMA_CA = get("KUMA_TLS_CA") ? readFileSync(get("KUMA_TLS_CA")) : undefined;
 const USER = get("KUMA_ADMIN_USER", "admin");
 const PASS = get("KUMA_ADMIN_PASSWORD");
 const SECRET = get("KUMA_PUSH_SECRET");
@@ -81,7 +85,7 @@ function saveJson(path, data) {
 
 function connect() {
     return new Promise((resolve, reject) => {
-        const socket = io(URL, { transports: ["websocket"], reconnection: false, timeout: 15000 });
+        const socket = io(URL, { transports: ["websocket"], reconnection: false, timeout: 15000, ca: KUMA_CA });
         const timer = setTimeout(() => reject(new Error(`cannot connect to Kuma at ${URL}`)), 20000);
         // Kuma registers its socket handlers only after sending "info"; anything emitted earlier is dropped.
         socket.once("info", () => { clearTimeout(timer); setTimeout(() => resolve(socket), 100); });

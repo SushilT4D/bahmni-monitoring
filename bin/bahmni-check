@@ -710,7 +710,7 @@ def push_to_kuma(cfg, key, r):
         q["ping"] = str(r.ping)
     url = "{}/api/push/{}?{}".format(cfg.kuma_url, push_token(secret, key), urllib.parse.urlencode(q))
     try:
-        urllib.request.urlopen(url, timeout=5).read()
+        urllib.request.urlopen(url, timeout=5, context=cfg.kuma_ssl_context()).read()
     except Exception as e:  # noqa: BLE001
         log("check", "push {} failed: {}".format(key, e))
 

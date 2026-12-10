@@ -74,7 +74,16 @@ class Config:
 
     @property
     def kuma_url(self):
-        return "http://{}:{}".format(self.get("KUMA_HOST", "127.0.0.1"), self.get("KUMA_PORT", "3001"))
+        """Kuma as seen from this Mac: KUMA_HOST is the address it listens on, so 0.0.0.0 is reached at 127.0.0.1."""
+        host = self.get("KUMA_HOST", "127.0.0.1")
+        host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+        scheme = "https" if self.get("KUMA_TLS_CERT") else "http"
+        return "{}://{}:{}".format(scheme, host, self.get("KUMA_PORT", "3001"))
+
+    def kuma_ssl_context(self):
+        """Verifies Kuma's certificate against the clinic CA (KUMA_TLS_CA), which Python does not find on its own."""
+        import ssl
+        return ssl.create_default_context(cafile=self.get("KUMA_TLS_CA") or None)
 
 
 # ------------------------------------------------------- clinic databases ----

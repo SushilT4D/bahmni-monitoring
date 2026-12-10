@@ -4,8 +4,8 @@ A status dashboard with automatic repairs for a Bahmni clinic Mac mini running i
 Built for remote sites with unreliable power and limited internet. Everything runs on the Mac itself,
 outside the Podman VM, so it keeps working when the VM is down.
 
-- **Status page** for clinic staff: <http://127.0.0.1:3001/status/clinic>, with a "Clinic System Status"
-  shortcut on the Desktop. Each check shows green or red. When something is red, a banner at the top says
+- **Status page** for clinic staff: <https://bahmni.clinic:3001/status/clinic> from any computer on the clinic
+  network (Kuma serves https with the clinic's certificate), with a "Clinic System Status" shortcut on the Desktop. Each check shows green or red. When something is red, a banner at the top says
   what it means and what to do.
 - **macOS notification** when a problem appears (after 2 consecutive failed checks) and when all checks are
   green again.
@@ -70,7 +70,7 @@ tail -f runtime/logs/check.log           # problems found / resolved
 cat runtime/state/status.json            # latest results, including the banner text
 ```
 
-Admin UI: <http://127.0.0.1:3001/dashboard>, user `admin`, password in `config.env`. The public status
+Admin UI: <https://bahmni.clinic:3001/dashboard>, user `admin`, password in `config.env`. The public status
 page hides individual check messages (a Kuma design choice), so the banner carries the explanation.
 The full message for every check is visible in the admin UI. The public page is cached for up to
 5 minutes.

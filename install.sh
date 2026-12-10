@@ -38,6 +38,13 @@ chmod 600 config.env
 # The clinic installer (task 095) passes its clinic folder.
 [[ -z "${BAHMNI_CLINIC_DIR:-}" ]] || setval CLINIC_DIR "$BAHMNI_CLINIC_DIR"
 CLINIC_DIR="$(val CLINIC_DIR)"; CLINIC_DIR="${CLINIC_DIR:-$HOME/bahmni-local/clinic}"
+# On a clinic Mac, Kuma serves https with the clinic's certificate on the clinic network: https://<LAN_NAME>:<port>.
+if [[ -n "${BAHMNI_CLINIC_DIR:-}" && -f "$CLINIC_DIR/certs/cert.pem" && -f "$CLINIC_DIR/certs/key.pem" ]]; then
+  setval KUMA_HOST 0.0.0.0
+  setval KUMA_TLS_CERT "$CLINIC_DIR/certs/cert.pem"
+  setval KUMA_TLS_KEY "$CLINIC_DIR/certs/key.pem"
+  setval KUMA_TLS_CA "$CLINIC_DIR/certs/clinic-ca.pem"
+fi
 [[ -f "$CLINIC_DIR/.env" ]] || echo "WARNING: $CLINIC_DIR/.env not found - database checks will fail. Set CLINIC_DIR in config.env."
 
 # ------------------------------------------------------------------ node ----
@@ -101,13 +108,20 @@ launchctl bootout "gui/$UID/org.bahmni.monitoring.backup" 2>/dev/null || true
 rm -f "$AGENTS/org.bahmni.monitoring.backup.plist"
 
 # ------------------------------------------------------------ provision ----
-URL="http://$(val KUMA_HOST):$(val KUMA_PORT)"
+KUMA_LOCAL_HOST="$(val KUMA_HOST)"; case "$KUMA_LOCAL_HOST" in ""|0.0.0.0|::) KUMA_LOCAL_HOST=127.0.0.1 ;; esac
+CURL_CA=()
+if [[ -n "$(val KUMA_TLS_CERT)" ]]; then
+  SCHEME=https; [[ -z "$(val KUMA_TLS_CA)" ]] || CURL_CA=(--cacert "$(val KUMA_TLS_CA)")
+else
+  SCHEME=http
+fi
+URL="$SCHEME://$KUMA_LOCAL_HOST:$(val KUMA_PORT)"
 say "Waiting for Uptime Kuma at $URL"
 for _ in $(seq 1 90); do
-  curl -sf -o /dev/null "$URL/api/entry-page" && break
+  curl -sf ${CURL_CA[@]+"${CURL_CA[@]}"} -o /dev/null "$URL/api/entry-page" && break
   sleep 2
 done
-curl -sf -o /dev/null "$URL/api/entry-page" || { echo "Kuma did not start; see runtime/logs/kuma.err.log"; exit 1; }
+curl -sf ${CURL_CA[@]+"${CURL_CA[@]}"} -o /dev/null "$URL/api/entry-page" || { echo "Kuma did not start; see runtime/logs/kuma.err.log"; exit 1; }
 say "Configuring Uptime Kuma"
 "$NODE_BIN" "$DIR/bin/kuma-provision.mjs"
 
@@ -115,7 +129,7 @@ say "Configuring Uptime Kuma"
 render check "$DIR/bin/bahmni-check" $'\t<key>StartInterval</key>\n\t<integer>60</integer>'
 
 # --------------------------------------------------------------- shortcut ----
-STATUS_URL="http://127.0.0.1:$(val KUMA_PORT)/status/$(val KUMA_STATUS_SLUG)"
+STATUS_URL="$SCHEME://$([[ $SCHEME == https ]] && echo localhost || echo 127.0.0.1):$(val KUMA_PORT)/status/$(val KUMA_STATUS_SLUG)"
 cat > "$HOME/Desktop/Clinic System Status.webloc" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -124,5 +138,6 @@ EOF
 
 say "Done"
 echo "   Status page:  $STATUS_URL   (shortcut on the Desktop)"
+[[ $SCHEME == http || "$(val KUMA_HOST)" != 0.0.0.0 ]] || echo "   On the clinic network: https://$(grep -E '^LAN_NAME=' "$CLINIC_DIR/.env" | tail -1 | cut -d= -f2- || true):$(val KUMA_PORT)/status/$(val KUMA_STATUS_SLUG)"
 echo "   Admin UI:     $URL/dashboard   user '$(val KUMA_ADMIN_USER)', password in $DIR/config.env"
 echo "   Run checks by hand:  $DIR/bin/bahmni-check --print"
